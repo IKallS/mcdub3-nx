@@ -190,6 +190,12 @@ else()
     set(MC3_GEN_OPT "-O1" CACHE STRING "Optimisation for the lifted code")
 endif()
 set(MC3_GEN_FLAGS "${MC3_GEN_OPT};-w;-fno-strict-aliasing;-fwrapv")
+# The guest-memory offset as a constant to the lifted code: no reload after
+# every guest store (recomp_types.h, RECOMP_CONST_MEM_OFFSET).
+option(MC3_CONST_MEM_OFFSET "Lifted code reads g_xbox_mem_offset as const" ON)
+if(MC3_CONST_MEM_OFFSET)
+    list(APPEND MC3_GEN_FLAGS "-DRECOMP_CONST_MEM_OFFSET")
+endif()
 # Debug info for the lifted C is gigabytes per build tree. Off by default:
 # backtraces and gdb breakpoints still name every sub_XXXXXXXX (symbols stay);
 # turn it on to step through lifted C line by line.
