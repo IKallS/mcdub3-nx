@@ -49,8 +49,14 @@
 # Anti-aliasing of edges (FXAA), applied to the final picture.
 #RECOMP_GL_FXAA=1
 
-# Sharpening strength, 0 (off) .. 1.
+# Sharpening strength, 0 (off) .. 1 (CAS; with fsr below, RCAS).
 #RECOMP_GL_SHARPEN=0.5
+
+# How the picture is scaled to the screen: bilinear, or fsr (AMD FSR 1.0:
+# edge-adaptive EASU upscaling, then RCAS sharpening). fsr keeps edges
+# clean at a lower RECOMP_GL_SCALE (1 instead of 1.5), which is the point
+# on the Switch. Only used when the screen is larger than the picture.
+#RECOMP_GL_UPSCALE=bilinear
 
 # Mipmaps: smoother textures in the distance, less shimmering.
 #RECOMP_GL_MIPS=1

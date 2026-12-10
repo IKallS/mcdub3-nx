@@ -43,7 +43,7 @@ export VULKAN DEBUG GEN_DEBUGINFO JOBS SECS HEADLESS GDB NO_GAME WINDOW VIDEO KE
 
 .PHONY: help setup nsp check-vm extract lift regen relift \
         xbe-edition build build-vk build-debug windows mac-app run run-gdb run-headless snapshot report hoststacks profile record difftest trap \
-        switch switch-vk send android android-release \
+        switch switch-vk launcher send android android-release \
         hd-dump hd-tools hd-upscale import-save save-sync-up save-sync-down \
         seeds lift-report log du clean-build clean-gen clean toolkit-test
 
@@ -176,6 +176,10 @@ hd-upscale:  ## hd/dump -> hd/textures, new ones only (FACTOR=2|3|4, MIN=px, FIL
 switch:  ## Build the NRO in devkitPro's pinned container (switch/devkitpro-image) and stage work-<game>/switch_sd; HD=1: with hd/textures; NATIVE=1: local devkitPro
 	@mkdir -p $(LOGS)
 	set -o pipefail; bash switch/$(if $(filter 1,$(NATIVE)),build.sh,docker_build.sh) 2>&1 | tee $(LOGS)/switch_$(NOW).log
+
+launcher:  ## The launcher NRO (presets, picture options; starts the game), staged as work-<game>/switch_sd/switch/<dir>/<dir>.nro; NATIVE=1: local devkitPro
+	@mkdir -p $(LOGS)
+	set -o pipefail; bash switch/$(if $(filter 1,$(NATIVE)),build_launcher.sh,docker_build.sh switch/build_launcher.sh) 2>&1 | tee $(LOGS)/launcher_$(NOW).log
 
 nsp:  ## NSP forwarders (home-menu apps; locally only), one per edition, from config/<game>/app.env, in the container; EDITION=usa for one, KEYS=keys/prod.keys
 	@mkdir -p $(LOGS)
