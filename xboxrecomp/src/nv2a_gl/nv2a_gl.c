@@ -42,6 +42,7 @@
 #endif
 #include <unistd.h>
 #include "gl_api.h"
+#include <math.h>           /* exp2f: FSR's RCAS strength */
 #include <stdlib.h>
 #include <string.h>
 #include "gl_merge.h"       /* state-changing GL calls flush a held draw first */
@@ -6490,6 +6491,228 @@ static uint32_t present_width(const GlSurf *s)
     return vw;
 }
 
+/* ── FSR 1.0 in the present pass (RECOMP_GL_UPSCALE=fsr) ──────────────
+ *
+ * The present scaled the picture to the screen with bilinear filtering in
+ * its FXAA pass. With fsr it runs in three: FXAA at the picture's own size
+ * into a texture, EASU (AMD FidelityFX Super Resolution 1.0's edge-adaptive
+ * upscaler: a 12-tap, direction- and edge-shaped Lanczos-2 approximation)
+ * to the screen's size, then RCAS (its contrast-adaptive sharpening, in
+ * place of the FXAA pass's CAS). The point on the Switch: render at a lower
+ * RECOMP_GL_SCALE and still get a sharp 720p. Written from AMD's published
+ * algorithm (ffx_fsr1.h, MIT; idea from gow-collection-nx), in plain GLSL
+ * 3.30 with texelFetch, no gathers, so the ES path takes it as it is. Used
+ * only when the screen is larger than the picture: EASU does not downscale.
+ * RECOMP_GL_SHARPEN 0..1 sets RCAS's strength (0 = none). */
+static GLuint s_fsr_easu, s_fsr_rcas, s_fsr_tex[2], s_fsr_fbo[2];
+static int    s_fsr_w[2], s_fsr_h[2];
+static GLint  s_fsr_con0, s_fsr_insz, s_fsr_off, s_fsr_con;
+static float  s_fsr_rcas_con;
+static int    s_fsr_on = -1;
+
+static GLuint fsr_link(const char *const *vs, const char *const *fs)
+{
+    GLuint v = compile(GL_VERTEX_SHADER, vs, 1), f = compile(GL_FRAGMENT_SHADER, fs, 1), p;
+    GLint ok = 0;
+    if (!v || !f) {
+        if (v) glDeleteShader(v);
+        if (f) glDeleteShader(f);
+        return 0;
+    }
+    p = glCreateProgram();
+    glAttachShader(p, v);
+    glAttachShader(p, f);
+    glLinkProgram(p);
+    glDeleteShader(v);
+    glDeleteShader(f);
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        glDeleteProgram(p);
+        return 0;
+    }
+    return p;
+}
+
+static int fsr_init(void)
+{
+    static const char *vs[1] = {
+        "#version 330 core\n"
+        "void main() {\n"
+        "    vec2 t = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
+        "    gl_Position = vec4(t * 2.0 - 1.0, 0.0, 1.0);\n"
+        "}\n" };
+    static const char *easu[1] = {
+        "#version 330 core\n"
+        "uniform sampler2D u_tex;\n"
+        "uniform vec4 u_con0;          /* in/out per axis; 0.5 * in/out - 0.5 */\n"
+        "uniform vec2 u_insz;          /* the input, in texels */\n"
+        "out vec4 o;\n"
+        "vec3 T(ivec2 p) { return texelFetch(u_tex, clamp(p, ivec2(0), ivec2(u_insz) - 1), 0).rgb; }\n"
+        "float LU(vec3 c) { return c.b * 0.5 + (c.r * 0.5 + c.g); }   /* luma x2 */\n"
+        "/* One of the four bilinear corners: its '+' of lumas a (up), b c d\n"
+        " * (row), e (down) adds to the edge direction and length, weighted. */\n"
+        "void setF(inout vec2 dir, inout float len, float w,\n"
+        "          float lA, float lB, float lC, float lD, float lE) {\n"
+        "    float lenX = 1.0 / max(max(abs(lD - lC), abs(lC - lB)), 1.0 / 32768.0);\n"
+        "    float dirX = lD - lB;\n"
+        "    dir.x += dirX * w;\n"
+        "    lenX = clamp(abs(dirX) * lenX, 0.0, 1.0); lenX *= lenX;\n"
+        "    len += lenX * w;\n"
+        "    float lenY = 1.0 / max(max(abs(lE - lC), abs(lC - lA)), 1.0 / 32768.0);\n"
+        "    float dirY = lE - lA;\n"
+        "    dir.y += dirY * w;\n"
+        "    lenY = clamp(abs(dirY) * lenY, 0.0, 1.0); lenY *= lenY;\n"
+        "    len += lenY * w;\n"
+        "}\n"
+        "/* A tap: the offset rotated into the edge's frame and stretched, then\n"
+        " * Lanczos-2 approximated without sin/sqrt (base x window). */\n"
+        "void tap(inout vec3 aC, inout float aW, vec2 off, vec2 dir, vec2 len2,\n"
+        "         float lob, float clp, vec3 c) {\n"
+        "    vec2 v = vec2(off.x * dir.x + off.y * dir.y, off.y * dir.x - off.x * dir.y) * len2;\n"
+        "    float d2 = min(dot(v, v), clp);\n"
+        "    float wB = 0.4 * d2 - 1.0, wA = lob * d2 - 1.0;\n"
+        "    wB *= wB; wA *= wA;\n"
+        "    wB = 1.5625 * wB - 0.5625;\n"
+        "    float w = wB * wA;\n"
+        "    aC += c * w; aW += w;\n"
+        "}\n"
+        "void main() {\n"
+        "    vec2 pp = floor(gl_FragCoord.xy) * u_con0.xy + u_con0.zw;\n"
+        "    vec2 fp = floor(pp);\n"
+        "    pp -= fp;\n"
+        "    ivec2 i = ivec2(fp);\n"
+        "    /*    b c\n"
+        "     *  e f g h\n"
+        "     *  i j k l\n"
+        "     *    n o     (f at i) */\n"
+        "    vec3 bC = T(i + ivec2(0, -1)), cC = T(i + ivec2(1, -1));\n"
+        "    vec3 eC = T(i + ivec2(-1, 0)), fC = T(i), gC = T(i + ivec2(1, 0)), hC = T(i + ivec2(2, 0));\n"
+        "    vec3 iC = T(i + ivec2(-1, 1)), jC = T(i + ivec2(0, 1)), kC = T(i + ivec2(1, 1)), lC = T(i + ivec2(2, 1));\n"
+        "    vec3 nC = T(i + ivec2(0, 2)), oC = T(i + ivec2(1, 2));\n"
+        "    float bL = LU(bC), cL = LU(cC), eL = LU(eC), fL = LU(fC), gL = LU(gC), hL = LU(hC);\n"
+        "    float iL = LU(iC), jL = LU(jC), kL = LU(kC), lL = LU(lC), nL = LU(nC), oL = LU(oC);\n"
+        "    vec2 dir = vec2(0.0);\n"
+        "    float len = 0.0;\n"
+        "    setF(dir, len, (1.0 - pp.x) * (1.0 - pp.y), bL, eL, fL, gL, jL);\n"
+        "    setF(dir, len, pp.x * (1.0 - pp.y),         cL, fL, gL, hL, kL);\n"
+        "    setF(dir, len, (1.0 - pp.x) * pp.y,         fL, iL, jL, kL, nL);\n"
+        "    setF(dir, len, pp.x * pp.y,                 gL, jL, kL, lL, oL);\n"
+        "    float dirR = dot(dir, dir);\n"
+        "    bool zro = dirR < 1.0 / 32768.0;\n"
+        "    dirR = zro ? 1.0 : inversesqrt(dirR);\n"
+        "    dir.x = zro ? 1.0 : dir.x;\n"
+        "    dir *= dirR;\n"
+        "    len = len * 0.5; len *= len;\n"
+        "    float stretch = dot(dir, dir) / max(abs(dir.x), abs(dir.y));\n"
+        "    vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);\n"
+        "    float lob = 0.5 + ((1.0 / 4.0 - 0.04) - 0.5) * len;\n"
+        "    float clp = 1.0 / lob;\n"
+        "    vec3 mn4 = min(min(fC, gC), min(jC, kC)), mx4 = max(max(fC, gC), max(jC, kC));\n"
+        "    vec3 aC = vec3(0.0);\n"
+        "    float aW = 0.0;\n"
+        "    tap(aC, aW, vec2( 0.0, -1.0) - pp, dir, len2, lob, clp, bC);\n"
+        "    tap(aC, aW, vec2( 1.0, -1.0) - pp, dir, len2, lob, clp, cC);\n"
+        "    tap(aC, aW, vec2(-1.0,  1.0) - pp, dir, len2, lob, clp, iC);\n"
+        "    tap(aC, aW, vec2( 0.0,  1.0) - pp, dir, len2, lob, clp, jC);\n"
+        "    tap(aC, aW, vec2( 0.0,  0.0) - pp, dir, len2, lob, clp, fC);\n"
+        "    tap(aC, aW, vec2(-1.0,  0.0) - pp, dir, len2, lob, clp, eC);\n"
+        "    tap(aC, aW, vec2( 1.0,  1.0) - pp, dir, len2, lob, clp, kC);\n"
+        "    tap(aC, aW, vec2( 2.0,  1.0) - pp, dir, len2, lob, clp, lC);\n"
+        "    tap(aC, aW, vec2( 2.0,  0.0) - pp, dir, len2, lob, clp, hC);\n"
+        "    tap(aC, aW, vec2( 1.0,  0.0) - pp, dir, len2, lob, clp, gC);\n"
+        "    tap(aC, aW, vec2( 1.0,  2.0) - pp, dir, len2, lob, clp, oC);\n"
+        "    tap(aC, aW, vec2( 0.0,  2.0) - pp, dir, len2, lob, clp, nC);\n"
+        "    /* no ringing: clamped to the 2x2 around the sample */\n"
+        "    o = vec4(min(mx4, max(mn4, aC / aW)), 1.0);\n"
+        "}\n" };
+    static const char *rcas[1] = {
+        "#version 330 core\n"
+        "uniform sampler2D u_tex;\n"
+        "uniform vec2 u_off;           /* the viewport's origin */\n"
+        "uniform float u_con;          /* strength: exp2(-stops), 0 = none */\n"
+        "out vec4 o;\n"
+        "vec3 T(ivec2 p) { return texelFetch(u_tex, clamp(p, ivec2(0), textureSize(u_tex, 0) - 1), 0).rgb; }\n"
+        "void main() {\n"
+        "    ivec2 p = ivec2(gl_FragCoord.xy - u_off);\n"
+        "    /*   b\n"
+        "     * d e f\n"
+        "     *   h   */\n"
+        "    vec3 b = T(p + ivec2(0, -1)), d = T(p + ivec2(-1, 0)), e = T(p);\n"
+        "    vec3 f = T(p + ivec2(1, 0)), h = T(p + ivec2(0, 1));\n"
+        "    vec3 mn4 = min(min(b, d), min(f, h)), mx4 = max(max(b, d), max(f, h));\n"
+        "    /* the largest negative lobe that neither clips to 0 nor to 1 */\n"
+        "    vec3 hitMin = min(mn4, e) / max(4.0 * mx4, vec3(1e-5));\n"
+        "    vec3 hitMax = (1.0 - max(mx4, e)) / min(4.0 * mn4 - 4.0, vec3(-1e-5));\n"
+        "    vec3 lobeC = max(-hitMin, hitMax);\n"
+        "    float lobe = max(-(0.25 - 1.0 / 16.0), min(max(lobeC.r, max(lobeC.g, lobeC.b)), 0.0)) * u_con;\n"
+        "    o = vec4((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 1.0);\n"
+        "}\n" };
+    int i;
+    if (s_fsr_on >= 0)
+        return s_fsr_on;
+    {
+        const char *e = getenv("RECOMP_GL_UPSCALE");
+        s_fsr_on = e && !strcmp(e, "fsr");
+    }
+    if (!s_fsr_on)
+        return 0;
+    s_fsr_easu = fsr_link(vs, easu);
+    s_fsr_rcas = fsr_link(vs, rcas);
+    if (!s_fsr_easu || !s_fsr_rcas) {
+        fprintf(stderr, "  [GL] FSR shaders failed: bilinear present\n");
+        if (s_fsr_easu) glDeleteProgram(s_fsr_easu);
+        if (s_fsr_rcas) glDeleteProgram(s_fsr_rcas);
+        s_fsr_easu = s_fsr_rcas = 0;
+        s_fsr_on = 0;
+        return 0;
+    }
+    s_fsr_con0 = glGetUniformLocation(s_fsr_easu, "u_con0");
+    s_fsr_insz = glGetUniformLocation(s_fsr_easu, "u_insz");
+    s_fsr_off = glGetUniformLocation(s_fsr_rcas, "u_off");
+    s_fsr_con = glGetUniformLocation(s_fsr_rcas, "u_con");
+    glUseProgram(s_fsr_easu);
+    glUniform1i(glGetUniformLocation(s_fsr_easu, "u_tex"), 0);
+    glUseProgram(s_fsr_rcas);
+    glUniform1i(glGetUniformLocation(s_fsr_rcas, "u_tex"), 0);
+    s_cur_prog = s_fsr_rcas;
+    {
+        /* RECOMP_GL_SHARPEN k: RCAS at 2(1 - k) stops below its maximum. */
+        const char *e = getenv("RECOMP_GL_SHARPEN");
+        float k = e ? (float)atof(e) : 0.5f;
+        k = k < 0.0f ? 0.0f : k > 1.0f ? 1.0f : k;
+        s_fsr_rcas_con = k > 0.0f ? exp2f(-2.0f * (1.0f - k)) : 0.0f;
+    }
+    glGenTextures(2, s_fsr_tex);
+    glGenFramebuffers(2, s_fsr_fbo);
+    for (i = 0; i < 2; i++)
+        s_fsr_w[i] = s_fsr_h[i] = 0;
+    fprintf(stderr, "  [GL] present upscaled with FSR 1.0 (EASU + RCAS %.2f) (RECOMP_GL_UPSCALE)\n",
+            s_fsr_rcas_con);
+    return 1;
+}
+
+/* FSR's intermediate i (0: the FXAA'd picture, 1: EASU's output) at w x h,
+ * bound as the draw framebuffer. */
+static void fsr_target(int i, int w, int h)
+{
+    if (s_fsr_w[i] != w || s_fsr_h[i] != h) {
+        glBindTexture(GL_TEXTURE_2D, s_fsr_tex[i]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        tex_param_forget(s_fsr_tex[i]);
+        tex_bind_forget();
+        glBindFramebuffer(GL_FRAMEBUFFER, s_fsr_fbo[i]);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_fsr_tex[i], 0);
+        s_fsr_w[i] = w;
+        s_fsr_h[i] = h;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, s_fsr_fbo[i]);
+    glViewport(0, 0, w, h);
+}
+
 /* Present s (sw stored columns drawn) into the window rectangle through
  * FXAA; 0 when it is off (the caller blits). Default framebuffer bound. */
 static int present_fxaa(GlSurf *s, GLint sw, int dx, int dy, int dw, int dh)
@@ -6587,7 +6810,54 @@ static int present_fxaa(GlSurf *s, GLint sw, int dx, int dy, int dw, int dh)
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     tex_param_forget(s->tex);                /* bind_stage sets its own again */
     glBindVertexArray(s_fx_vao);
-    glDrawArrays(GL_TRIANGLES, 0, 3);
+    {
+        /* FSR: the picture's own size, when the screen is larger. */
+        int iw = (int)((full[1] - full[0]) * (float)s->pw + 0.5f);
+        int ih = (int)((full[3] - full[2]) * (float)s->ph + 0.5f);
+        if (iw > 0 && ih > 0 && (long)dw * dh > (long)iw * ih * 11 / 10 && fsr_init()) {
+            /* 1: FXAA at the picture's size, no CAS (RCAS sharpens) */
+            fsr_target(0, iw, ih);
+            glUseProgram(s_fx_prog);
+            s_cur_prog = s_fx_prog;
+            glUniform1f(s_fx_sharp, 0.0f);
+            active_unit(0);
+            bind_tex(s->tex);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            /* 2: EASU to the screen's size */
+            fsr_target(1, dw, dh);
+            glUseProgram(s_fsr_easu);
+            s_cur_prog = s_fsr_easu;
+            {
+                float con0[4], insz[2];
+                con0[0] = (float)iw / (float)dw;
+                con0[1] = (float)ih / (float)dh;
+                con0[2] = 0.5f * con0[0] - 0.5f;
+                con0[3] = 0.5f * con0[1] - 0.5f;
+                insz[0] = (float)iw;
+                insz[1] = (float)ih;
+                glUniform4fv(s_fsr_con0, 1, con0);
+                glUniform2fv(s_fsr_insz, 1, insz);
+            }
+            bind_tex(s_fsr_tex[0]);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            /* 3: RCAS into the window */
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glViewport(dx, dy, dw, dh);
+            glUseProgram(s_fsr_rcas);
+            s_cur_prog = s_fsr_rcas;
+            {
+                float off[2];
+                off[0] = (float)dx;
+                off[1] = (float)dy;
+                glUniform2fv(s_fsr_off, 1, off);
+            }
+            glUniform1f(s_fsr_con, s_fsr_rcas_con);
+            bind_tex(s_fsr_tex[1]);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        } else {
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        }
+    }
     glBindVertexArray(s_vao);
     state_dirty();
     return 1;
