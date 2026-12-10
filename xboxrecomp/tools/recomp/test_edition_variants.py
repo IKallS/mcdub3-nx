@@ -31,6 +31,25 @@ def test_jcc_with_an_edition_variant():
     assert BASE + 2 in lifter.EDITION_VARIANTS_APPLIED
 
 
+def test_lifting_the_variant_edition_gives_the_same_condition():
+    # The USA disc's bytes (jae, 0x73) lifted with base ja: same choice as
+    # lifting the European disc.
+    lifter.EDITION_VARIANT_JCC.clear()
+    lifter.EDITION_VARIANT_BASE.clear()
+    try:
+        lifter.EDITION_VARIANT_JCC[BASE + 2] = [(1, 'jae')]
+        lifter.EDITION_VARIANT_BASE[BASE + 2] = 'ja'
+        eur = translate(bytes.fromhex('3c1e' '7701' '90' 'c3'))
+        usa = translate(bytes.fromhex('3c1e' '7301' '90' 'c3'))
+    finally:
+        lifter.EDITION_VARIANT_JCC.clear()
+        lifter.EDITION_VARIANT_BASE.clear()
+    assert 'g_recomp_xbe_variant == 1 ?' in usa, usa
+    # the code, not the comment (which names the lifted disc's mnemonic)
+    cond = lambda code: [l.split('/*')[0] for l in code.splitlines() if 'g_recomp_xbe_variant' in l]
+    assert cond(eur) == cond(usa), (cond(eur), cond(usa))
+
+
 def test_without_variants_nothing_changes():
     lifter.EDITION_VARIANT_JCC.clear()
     code = translate(bytes.fromhex('3c1e' '7701' '90' 'c3'))

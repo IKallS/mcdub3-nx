@@ -516,8 +516,17 @@ def _edition_variant_jcc(insn, cond_expr, desc, flag_setter, flag_ops):
         return cond_expr, desc
     base = EDITION_VARIANT_BASE.get(insn.address)
     if base and base != insn.mnemonic:
-        raise ValueError("edition variants: 0x%08X is %s in this XBE, the config says %s"
-                         % (insn.address, insn.mnemonic, base))
+        # Lifting another edition's disc (the MC3 Remix's USA disc, whose jcc
+        # is the variant's): the default stays the config's base, so the C is
+        # the same whichever listed edition was lifted.
+        if insn.mnemonic not in [m for _, m in alts]:
+            raise ValueError("edition variants: 0x%08X is %s in this XBE, the config says %s"
+                             % (insn.address, insn.mnemonic, base))
+        base_cond = _make_condition(base, flag_setter, flag_ops)
+        if not base_cond:
+            raise ValueError("edition variants at 0x%08X: no condition for %s after %s"
+                             % (insn.address, base, flag_setter))
+        cond_expr = base_cond[0]
     for variant, mnemonic in alts:
         alt = _make_condition(mnemonic, flag_setter, flag_ops)
         if not alt:
