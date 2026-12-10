@@ -570,8 +570,9 @@ static int xbe_matches_lift(const void *data, size_t size)
         return 1;
     for (i = 0; i < size; i++)
         h = (h ^ p[i]) * 0x100000001b3ull;
-    if (size == MC3_XBE_SIZE && h == MC3_XBE_FNV64)
-        return 1;                            /* the disc that was lifted */
+    /* The lifted disc goes through the list too: it may carry a branch
+     * variant (the Remix lifted from its USA disc, whose jcc is variant 1;
+     * the lift's default condition is always the config's base). */
     for (i = 0; i < sizeof known / sizeof known[0]; i++) {
         if (h == known[i].fnv) {
             s_disc_edition = known[i].name;
@@ -592,6 +593,8 @@ static int xbe_matches_lift(const void *data, size_t size)
         snprintf(names + strlen(names), sizeof names - strlen(names), "%s%s",
                  i ? ", " : "", known[i].name);
     }
+    if (size == MC3_XBE_SIZE && h == MC3_XBE_FNV64)
+        return 1;                            /* the disc that was lifted */
     snprintf(msg, sizeof msg,
              "This build runs Midnight Club 3: DUB Edition from the %s disc "
              "(default.xbe of %u bytes). The default.xbe found is %zu bytes%s: "
