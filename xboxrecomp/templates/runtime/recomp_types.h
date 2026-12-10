@@ -99,8 +99,19 @@ void recomp_debug_service(uint32_t service, uint32_t arg_va);
  * When mapped elsewhere, this adjusts all memory accesses.
  *
  * Set once during memory initialization, then read-only.
+ *
+ * RECOMP_CONST_MEM_OFFSET (set for the lifted code only): the lifted code
+ * sees it const. Built with -fno-strict-aliasing, every guest store through
+ * MEM*() could otherwise have changed it, so the compiler reloaded it after
+ * each one (the Switch build: `str; ldr x, [got]; str; ldr ...`). It is
+ * written before any lifted code runs (xbox_memory_layout.c, main.c), never
+ * after; the runtime, which writes it, keeps the plain declaration.
  */
+#ifdef RECOMP_CONST_MEM_OFFSET
+extern const ptrdiff_t g_xbox_mem_offset;
+#else
 extern ptrdiff_t g_xbox_mem_offset;
+#endif
 
 /* Bounds of the title's executable sections, filled in by
  * xbox_MemoryLayoutInit from the XBE's own section table. Zero means "not
