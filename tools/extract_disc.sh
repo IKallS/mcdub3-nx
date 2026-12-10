@@ -18,7 +18,9 @@ ISO="${1:-}"
 
 mkdir -p "$MC3_GAME_DIR"
 cd "$XBOXRECOMP_DIR"
-"$MC3_PYTHON" -m tools.xiso ls "$ISO" | head -5
+# A preview: head closes the pipe early (broken pipe on discs with many
+# files, the Remix's 909), which pipefail would make fatal.
+{ "$MC3_PYTHON" -m tools.xiso ls "$ISO" 2>/dev/null || true; } | head -5
 "$MC3_PYTHON" -m tools.xiso unpack "$ISO" -o "$MC3_GAME_DIR"
 
 [ -f "$MC3_GAME_DIR/default.xbe" ] || mc3_fail "no default.xbe after unpacking"
