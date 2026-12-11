@@ -41,7 +41,7 @@ export VULKAN DEBUG GEN_DEBUGINFO JOBS SECS HEADLESS GDB NO_GAME WINDOW VIDEO KE
        MC3_WORK MC3_GAME_DIR MC3_MMIO_SECTIONS MC3_RECOMP_ARGS MC3_DISASM_ARGS FACTOR MIN FILES HD SCALE UI_SCALE SETTINGS GAME \
        RELEASE_DIR MC3_BUILD_ID EDITION WIN_ARCH DISC
 
-.PHONY: help setup nsp check-vm extract lift regen relift \
+.PHONY: help setup nsp dkpack switch-dk check-vm extract lift regen relift \
         xbe-edition build build-vk build-debug windows mac-app run run-gdb run-headless snapshot report hoststacks profile record difftest trap \
         switch switch-vk launcher send android android-release \
         hd-dump hd-tools hd-upscale import-save save-sync-up save-sync-down \
@@ -193,6 +193,12 @@ android:  ## The APK for testing: work-<game>/android/<app>-<version>-debug.apk 
 android-release:  ## The APK to hand out: work-<game>/android/<app>-<version>.apk (mcdub3-1.0.0.apk), signed with keys/android-release.jks (made the first time; keep a copy)
 	@mkdir -p $(LOGS)
 	set -o pipefail; bash tools/android_build.sh release 2>&1 | tee $(LOGS)/android_$(NOW).log
+
+dkpack:  ## The deko3d shader pack work-<game>/dkshaders.bin from the progcache files (PROGCACHE="a.bin b.bin"; ADR 0011)
+	bash tools/dkpack.sh
+
+switch-dk:  ## Switch build with deko3d (ADR 0011), staged with its shader pack
+	$(MAKE) switch DEKO3D=1
 
 switch-vk:  ## Switch build with Vulkan (NVK)
 	$(MAKE) switch VULKAN=1

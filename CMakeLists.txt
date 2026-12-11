@@ -74,6 +74,10 @@ set(XBOXRECOMP_APP_NAME "${MC3_SD_DIR}" CACHE STRING "" FORCE)
 option(MC3_VULKAN "Render with Vulkan instead of OpenGL" OFF)
 set(XBOXRECOMP_VULKAN ${MC3_VULKAN} CACHE BOOL "" FORCE)
 
+# deko3d (nv2a_dk; Switch only, docs/decisions/0011) instead of OpenGL.
+option(MC3_DEKO3D "Render with deko3d instead of OpenGL (Switch)" OFF)
+set(XBOXRECOMP_DEKO3D ${MC3_DEKO3D} CACHE BOOL "" FORCE)
+
 # Windows: the same renderer and SDL host as Linux and macOS, not the
 # toolkit's Direct3D 11 path (MC3 draws through the pushbuffer executor).
 if(WIN32)
@@ -172,6 +176,17 @@ endif()
 if(MC3_VULKAN)
     target_compile_definitions(${PROJECT_NAME} PRIVATE MC3_VULKAN=1)
 endif()
+if(MC3_DEKO3D)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE MC3_DEKO3D=1)
+    if(NINTENDO_SWITCH)
+        # The in-game menu (+ and R), drawn with FreeType from the system font.
+        target_sources(${PROJECT_NAME} PRIVATE src/nx_menu.c)
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(MC3_FT REQUIRED freetype2)
+        target_include_directories(${PROJECT_NAME} PRIVATE ${MC3_FT_INCLUDE_DIRS})
+        target_link_libraries(${PROJECT_NAME} PRIVATE ${MC3_FT_STATIC_LDFLAGS})
+    endif()
+endif()
 
 target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -202,6 +217,18 @@ endif()
 option(MC3_GEN_DEBUGINFO "Debug info (-g) for the lifted code" OFF)
 if(NOT MC3_GEN_DEBUGINFO)
     list(APPEND MC3_GEN_FLAGS "-g0")
+endif()
+# Switch: the guest registers are thread-local, and devkitA64 reads the
+# thread pointer with a call (-mtp=soft: __aarch64_read_tp, two loads from
+# TPIDRRO_EL0) -- 127 000 calls in the lifted code, ~10% of the game thread
+# (DK20's profile). With -mtp=el0 it is one mrs of TPIDR_EL0, which
+# src/switch_nx.c sets to the same pointer in every thread (threadCreate
+# wrapped, and the main thread at start). Off: MC3_GEN_TP_EL0=OFF.
+option(MC3_GEN_TP_EL0 "Switch: lifted code reads the thread pointer from TPIDR_EL0" ON)
+if(NINTENDO_SWITCH AND MC3_GEN_TP_EL0)
+    list(APPEND MC3_GEN_FLAGS "-mtp=el0")
+    target_compile_definitions(${PROJECT_NAME} PRIVATE MC3_TP_EL0=1)
+    target_link_options(${PROJECT_NAME} PRIVATE "-Wl,--wrap=threadCreate")
 endif()
 set_source_files_properties(${MC3_GEN_SOURCES} PROPERTIES COMPILE_OPTIONS "${MC3_GEN_FLAGS}")
 target_link_libraries(${PROJECT_NAME} PRIVATE m)

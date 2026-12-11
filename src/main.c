@@ -397,10 +397,15 @@ static void *perf_thread(void *arg)
                         idle, held);
             {   /* where the GL thread's time goes, per phase of a draw */
                 extern void nv2a_gl_prof_stats(double secs, char *out, size_t n);
-                char gl[480];
+                char gl[1200];
                 nv2a_gl_prof_stats(secs, gl, sizeof gl);
                 if (gl[0])
                     fprintf(stderr, "[perf] GL %s\n", gl);
+            }
+            {   /* the host code's hottest places (RECOMP_HOSTPROF, Switch) */
+                extern void switch_hostprof_report(void) __attribute__((weak));
+                if (switch_hostprof_report)
+                    switch_hostprof_report();
             }
         }
         {   /* D3D's flip queue (sub_003E4EF0 retires entry i when the vblank
@@ -789,7 +794,10 @@ static int game_main(void)
      * XBOXRECOMP_WIN_SDL_GL); MC3_GPU=0 keeps the executor's CPU renderer
      * (slow, but a useful reference). */
     if (!env_is("MC3_GPU", "0")) {
-#if defined(MC3_VULKAN)
+#if defined(MC3_DEKO3D)
+        extern void nv2a_dk_install(void);
+        nv2a_dk_install();
+#elif defined(MC3_VULKAN)
         extern void nv2a_vk_install(void);
         nv2a_vk_install();
 #else
@@ -855,13 +863,18 @@ void xbox_nx_track_thread(void *entry);
 
 /* Horizon's main-thread stack is small for recompiled code: boot the title on
  * a thread with a desktop-sized stack, spread off core 0. */
+static volatile int s_game_done;
+
 static void *game_thread(void *arg)
 {
     xbox_nx_spread_thread();
     xbox_nx_track_thread(NULL);
     *(int *)arg = game_main();
+    s_game_done = 1;
     return NULL;
 }
+
+void switch_wait_game(pthread_t th, volatile int *done);
 
 int main(int argc, char **argv)
 {
@@ -875,7 +888,7 @@ int main(int argc, char **argv)
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 16u * 1024 * 1024);
     if (pthread_create(&th, &attr, game_thread, &rc) == 0)
-        pthread_join(th, NULL);
+        switch_wait_game(th, &s_game_done);     /* + and R: back to the launcher */
     else
         fprintf(stderr, "[FATAL] cannot start the game thread\n");
     switch_shutdown();

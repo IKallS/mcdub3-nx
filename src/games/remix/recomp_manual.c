@@ -2246,9 +2246,23 @@ void sub_00020880(void)
  * 0x4B2D48 (clamped) and 0x4B2D50 (its reciprocal). Only steps of 1/30
  * (races); the title flythrough's 1/60 half-speed showcase is left alone.
  * Replays recorded this way may play back slightly differently. */
+/* Above 30 fps (RECOMP_VBLANK_HZ=120, the port's 60 fps limit) the same
+ * fixed 1/30 s a frame made races 1.5-2x fast (DK24, 40-46 fps, 2026-12-11):
+ * there every race frame advances by the real time, from 1/120 s up, and a
+ * frame within 10% of 1/30 s keeps the game's own step. Outside races the
+ * step is the measured one rounded up to 1/60, 1/30, 1/20 or 1/15 (0x534776):
+ * at 45 fps every frame counted as 1/30. Unlocked, the rounding is off for
+ * the call (sub_0020B6F0 below). */
+extern int xbox_vblank_hz(void) __attribute__((weak));
+static int fps_unlocked(void)
+{
+    return xbox_vblank_hz && xbox_vblank_hz() > 61;
+}
+
 static void realtime_step(float real)
 {
     static int on = -1;
+    int un = fps_unlocked();
     static float cap;
     float f = MEMF(0x004B2D58u), scale = MEMF(0x004B2D6Cu), d, cl;
     if (on < 0) {
@@ -2260,9 +2274,13 @@ static void realtime_step(float real)
             fprintf(stderr, "[TIME] races advance in real time below 30 fps, steps up to %.4f s"
                     " (MC3_REALTIME)\n", cap);
     }
-    if (!on || MEM32(0x00534770u) == 0 || f < 0.030f || f > 0.037f || real <= f * 1.1f)
+    if (!(on || un) || MEM32(0x00534770u) == 0 || f < 0.030f || f > 0.037f || real <= 0.0f)
         return;
+    if (real <= f * 1.1f && (!un || real >= f * 0.9f))
+        return;                                     /* a 30 fps frame, or slower-only mode */
     d = real < cap ? real : cap;
+    if (d < 1.0f / 120.0f)
+        d = 1.0f / 120.0f;
     MEMF(0x004B2D70u) = d;
     MEMF(0x0053475Cu) += (d - f) * scale;           /* game time: the real step, not f */
     MEMF(0x004B2D4Cu) = d * scale;
@@ -2294,7 +2312,14 @@ void sub_0020B6F0(void)
         real = last_ns ? (float)((now - last_ns) / 1e9) : 0.0f;
         last_ns = now;
     }
-    sub_0020B6F0_gen();
+    if (fps_unlocked()) {
+        uint8_t snap = MEM8(0x00534776u);
+        MEM8(0x00534776u) = 0;                      /* the measured step, not rounded up */
+        sub_0020B6F0_gen();
+        MEM8(0x00534776u) = snap;
+    } else {
+        sub_0020B6F0_gen();
+    }
     realtime_step(real);
     if (!on)
         return;

@@ -84,7 +84,10 @@ static const Choice ch_aniso[] = {
     C("1", "Desligado", "Off"), C("2", "2x", "2x"), C("4", "4x", "4x"), C("8", "8x", "8x"),
     C("16", "16x", "16x") };
 static const Choice ch_ui[] = { C("1", "1x", "1x"), C("2", "2x", "2x"), C("3", "3x", "3x") };
-static const Choice ch_perf[] = { C(NULL, "Desligado", "Off"), C("10", "A cada 10 s", "Every 10 s") };
+static const Choice ch_blur[] = {
+    C("0", "Nenhum", "None"), C("1", "Baixo", "Low"), C("2", "Médio", "Medium"),
+    C("3", "Alto", "High"), C("4", "Original", "Original") };
+static const Choice ch_perf[] ={ C(NULL, "Desligado", "Off"), C("10", "A cada 10 s", "Every 10 s") };
 static const Choice ch_lang[] = {
     C("en", "Inglês", "English"), C("fr", "Francês", "French"), C("de", "Alemão", "German"),
     C("es", "Espanhol", "Spanish"), C("it", "Italiano", "Italian") };
@@ -127,6 +130,18 @@ static Option s_opt[] = {
     { TAB_PICTURE, "RECOMP_GL_FILL", "Telas 4:3 em tela cheia", "4:3 screens full width",
       "Menus e vídeos 4:3 preenchem a largura da tela.", "4:3 menus and videos fill the width.",
       ch_onoff, N(ch_onoff), 1, 1, 1 },
+    { TAB_PICTURE, "RECOMP_DK_BLUR", "Desfoque de velocidade", "Speed blur",
+      "Intensidade do borrão ao correr (por ora só no DEKO3D). Original = como o jogo lê hoje.",
+      "How much the picture streaks at speed (DEKO3D only for now). Original = as read today.",
+      ch_blur, N(ch_blur), 2, 2, 1 },
+    { TAB_PERF, "RECOMP_CULL", "Descartar fora da tela", "Skip off-screen draws",
+      "O processador testa cada objeto antes de desenhar. Desligado pode ser mais rápido nas corridas.",
+      "The CPU tests each object before drawing it. Off may be faster in races.",
+      ch_onoff, N(ch_onoff), 1, 1, 1 },
+    { TAB_PERF, "RECOMP_OSD", "FPS e temperatura na tela", "FPS and temperature on screen",
+      "FPS, temperatura do chip e uso de CPU e GPU no canto (por ora só no DEKO3D).",
+      "FPS, chip temperature and CPU / GPU load in the corner (DEKO3D only for now).",
+      ch_onoff, N(ch_onoff), 0, 0, 1 },
     { TAB_PERF, "MC3_PERF", "Relatório de desempenho", "Performance report",
       "Grava no log onde o tempo de cada frame vai (para medir otimizações).",
       "Writes where each frame's time goes to the log (for measuring).",
@@ -144,8 +159,12 @@ static Option s_opt[] = {
       ch_layout, N(ch_layout), 0, 0, 0 },
     { TAB_GAME, "RECOMP_RUMBLE", "Vibração", "Rumble", "", "",
       ch_onoff, N(ch_onoff), 1, 1, 1 },
-    { TAB_GAME, "RECOMP_AUDIO_VOLUME", "Volume", "Volume", "", "",
-      ch_volume, N(ch_volume), 10, 10, 1 },
+    /* 50%: the game's own default (apu_xaudio2.c). At 100% the output
+     * limiter holds every loud passage at its ceiling: the music sounds
+     * crushed (Switch capture, 2026-12-10). */
+    { TAB_GAME, "RECOMP_AUDIO_VOLUME", "Volume", "Volume",
+      "Acima de 50% a música satura.", "Above 50% the music saturates.",
+      ch_volume, N(ch_volume), 5, 5, 1 },
 };
 #define OPT_N N(s_opt)
 enum { O_SCALE, O_UPSCALE, O_SHARPEN, O_FXAA, O_ANISO, O_UI };
@@ -180,7 +199,7 @@ static void preset_apply(int i)
 /* ── Files ────────────────────────────────────────────────────────────── */
 static char s_dir[512];                        /* our folder, no trailing slash */
 static char s_env_path[600], s_cfg_path[600];
-#define MAX_ED 8
+#define MAX_ED 24                      /* test builds pile up beside the editions */
 static char s_ed_path[MAX_ED][600], s_ed_name[MAX_ED][64];
 static int  s_ed_n, s_ed_cur;
 

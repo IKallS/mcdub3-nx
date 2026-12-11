@@ -17,6 +17,8 @@
 #   SD_ROOT        staging SD root (default $MC3_WORK/switch_sd)
 #   BUILD_DIR      default $MC3_WORK/build-switch[-vk]
 #   JOBS           parallel compile jobs (default: by free memory)
+#   DEKO3D=1       deko3d renderer (docs/decisions/0011), with the shader
+#                  pack from tools/dkpack.sh staged beside it
 #   VULKAN=1       Vulkan renderer against NVK_SDK / GLSLANG_DIR
 #                  (default $MC3_WORK/deps/{mesa-sdk/usr/local,glslang-switch})
 #   NO_GAME=1      stage only the NRO (skip syncing the disc)
@@ -41,8 +43,12 @@ KNOWN=$(sed -n 's/.*X("\([a-z0-9_-]*\)".*/\1/p' "$MC3_CONFIG/xbe_editions.h" | t
 case " $KNOWN " in *" $EDITION "*) ;; *) mc3_fail "EDITION=$EDITION is not in config/$MC3_GAME/xbe_editions.h (there: $KNOWN)";; esac
 NRO_NAME="$MC3_SD_DIR-$EDITION"
 SUFFIX=""
-ARGS=(-DMC3_VULKAN=OFF)
-if [ "${VULKAN:-0}" = "1" ]; then
+ARGS=(-DMC3_VULKAN=OFF -DMC3_DEKO3D=OFF)
+if [ "${DEKO3D:-0}" = "1" ]; then
+    # deko3d renderer (docs/decisions/0011): its shader pack is staged too.
+    SUFFIX="-dk"; NRO_NAME="$NRO_NAME-deko3d"
+    ARGS=(-DMC3_VULKAN=OFF -DMC3_DEKO3D=ON)
+elif [ "${VULKAN:-0}" = "1" ]; then
     SUFFIX="-vk"; NRO_NAME="$NRO_NAME-vulkan"
     NVK_SDK="${NVK_SDK:-$MC3_WORK/deps/mesa-sdk/usr/local}"
     GLSLANG_DIR="${GLSLANG_DIR:-$MC3_WORK/deps/glslang-switch}"
@@ -91,6 +97,13 @@ mkdir -p "$DEST"
 BUILT="$BUILD/$MC3_APP"
 [ -f "$BUILT.nro" ] || BUILT="$BUILD/mcdub3"
 cp "$BUILT.nro" "$DEST/$NRO_NAME.nro"
+if [ "${DEKO3D:-0}" = "1" ]; then
+    if [ -f "$MC3_WORK/dkshaders.bin" ]; then
+        cp "$MC3_WORK/dkshaders.bin" "$DEST/dkshaders.bin"
+    else
+        echo "  (no $MC3_WORK/dkshaders.bin yet: make dkpack; draws without a packed program are skipped)"
+    fi
+fi
 rm -f "$DEST/mcdub3.nro" "$DEST/mcdub3-vulkan.nro" "$DEST/mcdub3-lto.nro"   # names before 2026-10-21
 # Keep the ELF of every staged NRO, by hash: crash offsets in a console log
 # only resolve against the exact build that wrote it.
