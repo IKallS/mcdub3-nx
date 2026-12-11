@@ -50,6 +50,11 @@ static int s_exec_enabled = -1;
  * (about 40% of its thread in X-Men Legends' levels). */
 static uint16_t s_seen_slot[8][0x2000 / 4];
 
+/* The inventory is printed only with RECOMP_PB_SCAN: without it, counting
+ * every word cost the deko3d executor about a sixth of its thread (Switch,
+ * 2026-12-10, a sampling profile). */
+static int s_survey;
+
 static void note(uint32_t subch, uint32_t method)
 {
     uint16_t *slot = &s_seen_slot[subch & 7][(method & 0x1FFC) / 4];
@@ -231,9 +236,11 @@ void nv2a_pb_scan(uint32_t put_phys)
     uint32_t put = put_phys & PB_PHYS_MASK;
     uint32_t words = 0, jumps = 0, unknown = 0;
 
-    if (s_exec_enabled < 0)
+    if (s_exec_enabled < 0) {
         s_exec_enabled = getenv("RECOMP_PB_EXEC") != NULL;
-    if (!(s_exec_enabled || getenv("RECOMP_PB_SCAN")))
+        s_survey = getenv("RECOMP_PB_SCAN") != NULL;
+    }
+    if (!(s_exec_enabled || s_survey))
         return;
     if (s_get == 0xFFFFFFFFu) {               /* never resynced: start at PUT */
         s_get = put;
@@ -312,7 +319,8 @@ void nv2a_pb_scan(uint32_t put_phys)
             for (uint32_t i = 0; i < count && s_get < PB_RAM_BYTES; i++) {
                 uint32_t m = noninc ? method : method + i * 4;
                 uint32_t param = *(const uint32_t *)(mem + (0x80000000u | s_get));
-                note(subch, m);
+                if (s_survey)
+                    note(subch, m);
                 /* Same walk, two consumers: the survey counts, the executor
                  * acts. Keeping them on one decode means they can never
                  * disagree about what the stream said. */

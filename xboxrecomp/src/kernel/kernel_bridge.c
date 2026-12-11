@@ -3047,6 +3047,35 @@ static int kernel_raise_interrupt(uint32_t vector)
  * flag), so frame times are not quantised to whole vblanks. */
 #define VBLANK_PERIOD_US 16683                    /* 59.94 Hz */
 
+/* The tick's period. RECOMP_VBLANK_HZ=120 doubles it: a title that shows a
+ * frame every second vblank (MC3, presentation interval 2) then runs at 60
+ * fps, its time step following the frames shown (mc3port does the same,
+ * nv2a_vblank_hz). Changed live by the port's menu (xbox_vblank_set_hz). */
+static volatile long s_vb_period_us;
+
+static long vb_period_us(void)
+{
+    if (!s_vb_period_us) {
+        const char *e = getenv("RECOMP_VBLANK_HZ");
+        double hz = e ? atof(e) : 0.0;
+        s_vb_period_us = hz >= 30.0 && hz <= 240.0 ? (long)(1e6 / (hz * 1000.0 / 1001.0))
+                                                   : VBLANK_PERIOD_US;
+    }
+    return s_vb_period_us;
+}
+
+/* The tick's rate in whole Hz (60 or 120 in practice). */
+int xbox_vblank_hz(void)
+{
+    return (int)(1e6 / (double)vb_period_us() * 1.001 + 0.5);
+}
+
+void xbox_vblank_set_hz(int hz)
+{
+    s_vb_period_us = hz >= 30 && hz <= 240 ? (long)(1e6 / (hz * 1000.0 / 1001.0))
+                                           : VBLANK_PERIOD_US;
+}
+
 static long long vb_now_us(void)
 {
     static LARGE_INTEGER f;
@@ -3101,10 +3130,10 @@ static void kernel_vblank_tick(void)
         s_vb_next_us = now;
     if (now < s_vb_next_us)
         return;
-    if (now - s_vb_next_us > VBLANK_PERIOD_US / 2)
-        s_vb_next_us = now + VBLANK_PERIOD_US;    /* far behind: restart here */
+    if (now - s_vb_next_us > vb_period_us() / 2)
+        s_vb_next_us = now + vb_period_us();      /* far behind: restart here */
     else
-        s_vb_next_us += VBLANK_PERIOD_US;         /* on time: no drift */
+        s_vb_next_us += vb_period_us();           /* on time: no drift */
     InterlockedIncrement(&s_vb_count);
 
     if (!xbox_GetConnectedInterrupt(NV2A_VECTOR))

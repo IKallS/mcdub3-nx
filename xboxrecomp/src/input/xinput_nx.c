@@ -178,6 +178,10 @@ static int stick_mag(HidAnalogStickState s)
     return (s.x < 0 ? -s.x : s.x) + (s.y < 0 ? -s.y : s.y);
 }
 
+/* The port's in-game menu (src/nx_menu.c), where there is one. */
+extern void nx_menu_request(void) __attribute__((weak));
+extern int nx_menu_input_blocked(u64 held) __attribute__((weak));
+
 int xbox_nx_pad_read(unsigned port, uint16_t *digital, uint8_t analog[8],
                      int16_t thumbs[4])
 {
@@ -218,6 +222,16 @@ int xbox_nx_pad_read(unsigned port, uint16_t *digital, uint8_t analog[8],
         if (stick_mag(sr) > stick_mag(r)) r = sr;
     }
     mutexUnlock(&s_lock);
+
+    /* + and R down together: the in-game menu. While it is open (and until
+     * its buttons are let go) the title sees no input. */
+    if ((b & HidNpadButton_Plus) && (b & HidNpadButton_R) && nx_menu_request)
+        nx_menu_request();
+    if (nx_menu_input_blocked && nx_menu_input_blocked(b)) {
+        b = 0;
+        memset(&l, 0, sizeof l);
+        memset(&r, 0, sizeof r);
+    }
 
     if (!mask[port])
         return 0;

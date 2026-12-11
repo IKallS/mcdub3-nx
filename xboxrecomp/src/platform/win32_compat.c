@@ -1740,6 +1740,46 @@ BOOL VirtualFree(LPVOID address, SIZE_T size, DWORD freeType)
     return TRUE;
 }
 
+/* Every view and mapping undone, for leaving the process to the homebrew
+ * loader (switch_nx.c's return to the launcher): code memory left mapped
+ * over heap blocks keeps them locked, and the loader then fails to take its
+ * memory back (2001-0106). The other threads are paused: no lock taken.
+ * Aliases first, then what they mirror. */
+int nx_release_all(void)
+{
+    int i, pass, bad = 0, n = 0;
+    for (pass = 0; pass < 2; pass++)
+        for (i = 0; i < NX_MAX_REGIONS; i++) {
+            nx_region *r = &s_nx[i];
+            Result rc = 0;
+            if (!r->len || r->heap || (pass == 0) != (r->alias_of != 0))
+                continue;
+            fprintf(stderr, "  [NX] releasing %p (+%zu KB): %s, source %p\n", (void *)r->addr,
+                    r->len / 1024, r->alias_of ? "alias" : r->src ? "code memory" : "shared memory",
+                    r->alias_of ? (void *)r->alias_of : r->src);
+            if (r->alias_of)
+                rc = svcUnmapProcessMemory((void *)r->addr, envGetOwnProcessHandle(),
+                                           (u64)r->alias_of, r->len);
+            else if (r->src)
+                rc = svcControlCodeMemory(r->shm, CodeMapOperation_UnmapOwner,
+                                          (void *)r->addr, r->len, 0);
+            else
+                rc = svcUnmapSharedMemory(r->shm, (void *)r->addr, r->len);
+            if (R_FAILED(rc)) {
+                fprintf(stderr, "  [NX] release of %p (+%zu KB) failed: 0x%X\n",
+                        (void *)r->addr, r->len / 1024, rc);
+                bad++;
+                continue;
+            }
+            if (r->src || r->owns_shm)
+                svcCloseHandle(r->shm);
+            n++;
+            memset(r, 0, sizeof *r);
+        }
+    fprintf(stderr, "  [NX] %d mappings released, %d failed\n", n, bad);
+    return bad;
+}
+
 BOOL VirtualProtect(LPVOID address, SIZE_T size, DWORD newProtect, PDWORD oldProtect)
 {
     (void)address; (void)size; (void)newProtect;

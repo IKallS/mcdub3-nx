@@ -3138,6 +3138,16 @@ static void cull_merge_stats(uint32_t lo, uint32_t nv)
     s_cull.prev_valid = 1;
 }
 
+/* RECOMP_CULL changed while running (the Switch port's in-game menu). */
+void nv2a_pb_set_cull(int on)
+{
+    if (s_cull.on < 0) {
+        s_cull.check = cull_env("RECOMP_CULL_CHECK", 0);
+        s_cull.stats = cull_env("RECOMP_DRAW_STATS", 0);
+    }
+    s_cull.on = on ? 1 : 0;
+}
+
 /* 1: drop the batch. lo/nv: the gathered vertex range. */
 static int cull_batch(uint32_t lo, uint32_t nv)
 {
@@ -3318,12 +3328,32 @@ static void attr_const_init(void);
 
 void (*nv2a_raw_batch_hook)(Nv2aRawBatch *rb, float *attrs);
 
+/* Time spent here before the back end's draw_raw (cull, gather, indices),
+ * and in the cull alone: the renderer's MC3_PERF line reads them. */
+uint64_t nv2a_raw_prep_ns, nv2a_raw_cull_ns, nv2a_raw_culled, nv2a_raw_batches;
+
+static uint64_t raw_now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
+static void raw_batch_inner(uint64_t t0);
+
 static void raw_batch(void)
+{
+    raw_batch_inner(raw_now());
+}
+
+static void raw_batch_inner(uint64_t t0)
 {
     Nv2aRawBatch rb;
     uint32_t lo = 0xFFFFFFFFu, hi = 0, i, a, nv;
     uint16_t present = 0, direct = 0;
+    uint64_t tc;
 
+    nv2a_raw_batches++;
     attr_const_init();
 
     for (i = 0; i < s_gpu.idx_count; i++) {
@@ -3333,12 +3363,18 @@ static void raw_batch(void)
     nv = hi - lo + 1;
     if (nv > 1u << 20)
         return;                                 /* not a real batch */
+    tc = raw_now();
     if (cull_batch(lo, nv)) {
+        uint64_t t1 = raw_now();
+        nv2a_raw_cull_ns += t1 - tc;
+        nv2a_raw_prep_ns += t1 - t0;
+        nv2a_raw_culled++;
         s_fs.culled++;
         s_gpu.drawn_offset = s_gpu.color_offset;
         s_gpu.drawn_pitch = s_gpu.pitch;
         return;
     }
+    nv2a_raw_cull_ns += raw_now() - tc;
     if (nv > s_raw_cap_v) {
         free(s_raw_attrs);
         s_raw_cap_v = nv + 1024;
@@ -3419,6 +3455,7 @@ static void raw_batch(void)
     rb.vp_const_gen = s_vp.const_gen ? s_vp.const_gen : 1;
     if (nv2a_raw_batch_hook)
         nv2a_raw_batch_hook(&rb, s_raw_attrs);
+    nv2a_raw_prep_ns += raw_now() - t0;
     s_backend->draw_raw(&rb);
     s_fs.raw++;
     s_gpu.tris_drawn += s_gpu.idx_count / 3;
