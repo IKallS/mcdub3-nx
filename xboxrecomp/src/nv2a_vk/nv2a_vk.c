@@ -3014,6 +3014,7 @@ static void vk_draw_raw(const Nv2aRawBatch *b)
             }
             fb->afunc = r[0x300 / 4] ? (int32_t)r[0x33C / 4] : 0x207;
             fb->aref = (float)(r[0x340 / 4] & 0xFF);
+            fb->pad[0] = fb->pad[1] = 0.0f;      /* u_odim: no dimming (nv2a_dk.c sets it) */
             ub[1].buffer = s_f->ring;
             ub[1].offset = fat;
             ub[1].range = sizeof(FsBlock);

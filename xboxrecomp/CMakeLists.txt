@@ -56,6 +56,7 @@ add_subdirectory(src/kernel)
 add_subdirectory(src/d3d)
 
 option(XBOXRECOMP_VULKAN "Build the Vulkan renderer (nv2a_vk) instead of OpenGL" OFF)
+option(XBOXRECOMP_DEKO3D "Build the deko3d renderer (nv2a_dk; Switch only) instead of OpenGL" OFF)
 
 # The Vulkan build on the Switch links mesa-switch's NVK. switch-sdl2 brings
 # switch-mesa's EGL/GL, a second copy of Mesa's utilities: strip them from
@@ -96,7 +97,9 @@ add_subdirectory(src/video)
 # XBOXRECOMP_WIN_SDL_GL): OpenGL, or Vulkan with XBOXRECOMP_VULKAN=ON.
 # Windows otherwise keeps its D3D11 path.
 if(XBOXRECOMP_SDL_HOST)
-    if(XBOXRECOMP_VULKAN)
+    if(XBOXRECOMP_DEKO3D)
+        add_subdirectory(src/nv2a_dk)
+    elseif(XBOXRECOMP_VULKAN)
         add_subdirectory(src/nv2a_vk)
     else()
         add_subdirectory(src/nv2a_gl)
@@ -118,7 +121,9 @@ target_link_libraries(xboxrecomp INTERFACE
     xbox_video
 )
 if(XBOXRECOMP_SDL_HOST)
-    if(XBOXRECOMP_VULKAN)
+    if(XBOXRECOMP_DEKO3D)
+        target_link_libraries(xboxrecomp INTERFACE xbox_nv2a_dk)
+    elseif(XBOXRECOMP_VULKAN)
         target_link_libraries(xboxrecomp INTERFACE xbox_nv2a_vk)
     else()
         target_link_libraries(xboxrecomp INTERFACE xbox_nv2a_gl)

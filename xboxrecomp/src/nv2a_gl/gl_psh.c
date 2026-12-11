@@ -345,6 +345,9 @@ int nv2a_gl_psh(const Nv2aPshKey *k, char *buf, size_t cap)
             "    vec4 u_fc0; vec4 u_fc1;\n"
             "    vec4 u_fogcolor;\n"
             "    int u_alpha_func; float u_alpha_ref;\n"
+            /* nv2a_dk.c: the speed blur's strength, as a dimming of the
+             * colour (x) and alpha (y) after the alpha test; 0: as is */
+            "    vec2 u_odim;\n"
             "};\n"
             "layout(location = 0) out vec4 fragColor;\n"
             "void main() {\n");
@@ -419,7 +422,10 @@ int nv2a_gl_psh(const Nv2aPshKey *k, char *buf, size_t cap)
         "    else if (u_alpha_func == 0x204) pass = ar >  u_alpha_ref;\n"
         "    else if (u_alpha_func == 0x205) pass = ar != u_alpha_ref;\n"
         "    else if (u_alpha_func == 0x206) pass = ar >= u_alpha_ref;\n"
-        "    if (!pass) discard;\n"
+        "    if (!pass) discard;\n");
+    if (nv2a_shader_vk)
+        emit(&o, "    fragColor *= vec4(vec3(1.0 - u_odim.x), 1.0 - u_odim.y);\n");
+    emit(&o,
         "#ifdef NV2A_SGN\n"
         "    if (u_sgn != 0) {\n"
         "        vec4 b = floor(fragColor * 255.0 + 0.5);\n"
