@@ -44,13 +44,18 @@ if [ -f "\$BUILD_DIR/CMakeCache.txt" ]; then
     cmake -DDK_FLIPY_DEFAULT=1 "\$BUILD_DIR" >/dev/null
 fi
 bash switch/build.sh
-cmake -DDK_FLIPY_DEFAULT=1 "\$BUILD_DIR" >/dev/null     # a first configure: set, then again
-ninja -C "\$BUILD_DIR"
+# A first configure made the tree with the default (0, the picture upside
+# down): set 1 and build again, which also stages the NRO again (v1.2.0's
+# first package shipped the staged copy from before, upside down).
+cmake -DDK_FLIPY_DEFAULT=1 "\$BUILD_DIR" >/dev/null
+bash switch/build.sh
 EOF
 bash switch/docker_build.sh "$MC3_WORK/release_game.sh"
 SRC="$STAGE_SD/switch/$DIR"
 grep -q '^DK_FLIPY_DEFAULT:STRING=1' "$MC3_WORK/build-switch-release/CMakeCache.txt" \
     || mc3_fail "the release build is not DK_FLIPY_DEFAULT=1"
+cmp -s "$SRC/$DIR-usa-deko3d.nro" "$MC3_WORK/build-switch-release/$MC3_APP.nro" \
+    || mc3_fail "the staged NRO is not the one just built"
 cp "$SRC/$DIR-usa-deko3d.nro" "$OUT/$DIR-usa.nro"
 cp "$SRC/dkshaders.bin" "$OUT/dkshaders.bin"
 
