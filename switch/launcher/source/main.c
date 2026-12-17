@@ -568,6 +568,10 @@ static int tab_rows(int tab, int *idx)
     return n;
 }
 
+#if defined(LAUNCHER_PUBLIC) && !defined(LAUNCHER_UPDATE_REPO)
+#error "the public launcher is the updater: give UPDATE_REPO"
+#endif
+
 static void draw_screen(void)
 {
     static const uint32_t pink = 0xFF8C28FFu, cyan = 0xFFFFC828u;
@@ -685,6 +689,337 @@ static void message(const char *m)
 }
 
 /* ── Main ─────────────────────────────────────────────────────────────── */
+/* ── The updater (public build, LAUNCHER_UPDATE_REPO) ─────────────────────
+ *
+ * Before the game starts: the newest release of LAUNCHER_UPDATE_REPO on
+ * GitHub (api.github.com, releases/latest), its tag against the version
+ * installed here (version.txt beside us, else LAUNCHER_VERSION). A newer
+ * one is offered; A downloads every file of this folder that the release
+ * has (<dir>-<edition>.nro, dkshaders.bin, <dir>.nro: this launcher), each to .part,
+ * checked against the release's size, then put in place. No network, no
+ * answer within a few seconds, or anything else wrong: the game starts as
+ * it is. TLS is the console's own (devkitPro's curl over the ssl service),
+ * with its own trusted certificates. */
+#ifdef LAUNCHER_UPDATE_REPO
+#include <curl/curl.h>
+#include <ctype.h>
+
+#define UPD_AGENT "mcdub3-nx-updater"
+
+static Framebuffer *s_ufb;
+static char s_ver_path[600];
+
+static void present(void)
+{
+    u32 stride;
+    int i;
+    u8 *dst = framebufferBegin(s_ufb, &stride);
+    for (i = 0; i < H; i++)
+        memcpy(dst + (size_t)i * stride, s_px + (size_t)i * W, (size_t)W * 4);
+    framebufferEnd(s_ufb);
+}
+
+/* The update screen: a title, a line under it, a bar (pct >= 0). */
+static void update_screen(const char *l1, const char *l2, int pct)
+{
+    uint32_t white = rgb(240, 240, 248), grey = rgb(150, 150, 170), dim = rgb(60, 60, 78);
+    background();
+    text(48, 52, 40, white, LAUNCHER_TITLE);
+    text(50, 82, 20, rgb(255, 60, 150), LAUNCHER_SUBTITLE);
+    text(96, 320, 34, white, l1);
+    if (l2)
+        text_wrap(96, 372, W - 192, 22, 32, grey, l2);
+    if (pct >= 0) {
+        int bw = W - 192, fw = bw * (pct > 100 ? 100 : pct) / 100;
+        rrect(96, 470, bw, 24, 12, dim, 255);
+        if (fw >= 24)
+            rrect(96, 470, fw, 24, 12, rgb(255, 60, 150), 255);
+    }
+    present();
+}
+
+/* Numbers in a version ("v1.2.0", "1.2"), compared one by one. */
+static int ver_cmp(const char *a, const char *b)
+{
+    int i;
+    for (i = 0; i < 4; i++) {
+        long x = 0, y = 0;
+        while (*a && !isdigit((unsigned char)*a)) a++;
+        while (*b && !isdigit((unsigned char)*b)) b++;
+        while (isdigit((unsigned char)*a)) x = x * 10 + (*a++ - '0');
+        while (isdigit((unsigned char)*b)) y = y * 10 + (*b++ - '0');
+        if (x != y)
+            return x < y ? -1 : 1;
+    }
+    return 0;
+}
+
+typedef struct { char *p; size_t n, cap; } UpdBuf;
+
+static size_t upd_mem(void *d, size_t sz, size_t nm, void *u)
+{
+    UpdBuf *b = u;
+    size_t k = sz * nm;
+    if (b->n + k + 1 > b->cap) {
+        size_t c = (b->n + k + 1) * 2;
+        char *q = c <= (4u << 20) ? realloc(b->p, c) : NULL;
+        if (!q)
+            return 0;                    /* over 4 MB: not the answer we want */
+        b->p = q;
+        b->cap = c;
+    }
+    memcpy(b->p + b->n, d, k);
+    b->n += k;
+    b->p[b->n] = 0;
+    return k;
+}
+
+static CURL *upd_easy(const char *url)
+{
+    CURL *c = curl_easy_init();
+    if (!c)
+        return NULL;
+    curl_easy_setopt(c, CURLOPT_URL, url);
+    curl_easy_setopt(c, CURLOPT_USERAGENT, UPD_AGENT);
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 6L);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
+    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(c, CURLOPT_FAILONERROR, 1L);
+    return c;
+}
+
+/* The string value after "key": in s, from p on. */
+static const char *json_str(const char *p, const char *key, char *out, size_t cap)
+{
+    char k[64];
+    size_t n = 0;
+    snprintf(k, sizeof k, "\"%s\"", key);
+    if (!(p = strstr(p, k)))
+        return NULL;
+    p += strlen(k);
+    while (*p == ' ' || *p == ':' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p != '"')
+        return NULL;
+    for (p++; *p && *p != '"' && n + 1 < cap; p++)
+        out[n++] = *p == '\\' && p[1] ? *++p : *p;
+    out[n] = 0;
+    return p;
+}
+
+static long long json_num(const char *p, const char *key)
+{
+    char k[64];
+    snprintf(k, sizeof k, "\"%s\"", key);
+    if (!(p = strstr(p, k)))
+        return -1;
+    p += strlen(k);
+    while (*p == ' ' || *p == ':') p++;
+    return isdigit((unsigned char)*p) ? strtoll(p, NULL, 10) : -1;
+}
+
+/* The asset called name in the release: its URL and size. */
+static int asset_of(const char *json, const char *name, char *url, size_t cap, long long *size)
+{
+    const char *a = strstr(json, "\"assets\"");
+    char v[256];
+    while (a && (a = json_str(a, "name", v, sizeof v))) {
+        if (!strcmp(v, name)) {
+            const char *u = json_str(a, "browser_download_url", url, cap);
+            *size = json_num(a, "size");
+            return u && *size > 0;
+        }
+    }
+    return 0;
+}
+
+typedef struct { FILE *f; long long got, size; const char *what; int pct; } UpdFile;
+
+static size_t upd_file(void *d, size_t sz, size_t nm, void *u)
+{
+    UpdFile *f = u;
+    size_t k = fwrite(d, sz, nm, f->f) * sz;
+    f->got += (long long)k;
+    return k;
+}
+
+static int upd_progress(void *u, curl_off_t dt, curl_off_t dn, curl_off_t ut, curl_off_t un)
+{
+    UpdFile *f = u;
+    int pct = f->size > 0 ? (int)(f->got * 100 / f->size) : 0;
+    if (!appletMainLoop())
+        return 1;                        /* the console is closing us */
+    if (pct != f->pct) {
+        char l2[160];
+        f->pct = pct;
+        snprintf(l2, sizeof l2, "%s: %lld de %lld MB", f->what,
+                 f->got >> 20, f->size >> 20);
+        update_screen("Baixando a atualização...", l2, pct);
+    }
+    return 0;
+}
+
+/* url -> path, through path.part; 1 if it arrived whole and is in place. */
+static int upd_download(const char *url, const char *path, long long size, const char *what)
+{
+    char part[700];
+    static char vbuf[256 << 10];
+    UpdFile f = { NULL, 0, size, what, -1 };
+    CURL *c;
+    CURLcode r;
+    snprintf(part, sizeof part, "%s.part", path);
+    if (!(f.f = fopen(part, "wb")))
+        return 0;
+    setvbuf(f.f, vbuf, _IOFBF, sizeof vbuf);
+    if (!(c = upd_easy(url))) {
+        fclose(f.f);
+        remove(part);
+        return 0;
+    }
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, upd_file);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &f);
+    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, upd_progress);
+    curl_easy_setopt(c, CURLOPT_XFERINFODATA, &f);
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);   /* stalled 20 s: give up */
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 20L);
+    r = curl_easy_perform(c);
+    curl_easy_cleanup(c);
+    if (fclose(f.f) != 0 || r != CURLE_OK || f.got != size) {
+        remove(part);
+        return 0;
+    }
+    remove(path);
+    return rename(part, path) == 0;
+}
+
+static void ver_installed(char *out, size_t cap)
+{
+    FILE *f = fopen(s_ver_path, "r");
+    snprintf(out, cap, "%s", LAUNCHER_VERSION);
+    if (f) {
+        char b[64];
+        if (fgets(b, sizeof b, f)) {
+            b[strcspn(b, "\r\n \t")] = 0;
+            if (b[0])
+                snprintf(out, cap, "%s", b);
+        }
+        fclose(f);
+    }
+}
+
+/* Wait for A (1) or B (0). */
+static int ask(PadState *pad)
+{
+    while (appletMainLoop()) {
+        u64 d;
+        padUpdate(pad);
+        d = padGetButtonsDown(pad);
+        if (d & HidNpadButton_A) return 1;
+        if (d & (HidNpadButton_B | HidNpadButton_Plus)) return 0;
+        svcSleepThread(16000000);
+    }
+    return 0;
+}
+
+static void update_run(Framebuffer *fb, PadState *pad)
+{
+    char have[64], tag[64], l2[300];
+    UpdBuf js = { 0 };
+    NifmInternetConnectionStatus st;
+    CURL *c;
+    int ok = 1, any = 0, i;
+
+    s_ufb = fb;
+    snprintf(s_ver_path, sizeof s_ver_path, "%s/version.txt", s_dir);
+    ver_installed(have, sizeof have);
+    update_screen("Procurando atualização...", NULL, -1);
+
+    if (R_FAILED(nifmInitialize(NifmServiceType_User)))
+        return;
+    if (R_FAILED(nifmGetInternetConnectionStatus(NULL, NULL, &st))
+            || st != NifmInternetConnectionStatus_Connected) {
+        nifmExit();
+        return;                          /* offline: play as it is */
+    }
+    if (R_FAILED(socketInitializeDefault())) {
+        nifmExit();
+        return;
+    }
+    sslInitialize(3);
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+
+    if ((c = upd_easy("https://api.github.com/repos/" LAUNCHER_UPDATE_REPO "/releases/latest"))) {
+        curl_easy_setopt(c, CURLOPT_TIMEOUT, 12L);
+        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, upd_mem);
+        curl_easy_setopt(c, CURLOPT_WRITEDATA, &js);
+        if (curl_easy_perform(c) != CURLE_OK) {
+            free(js.p);
+            js.p = NULL;
+        }
+        curl_easy_cleanup(c);
+    }
+    if (!js.p || !json_str(js.p, "tag_name", tag, sizeof tag) || ver_cmp(tag, have) <= 0)
+        goto out;                        /* no answer, or nothing newer */
+
+    snprintf(l2, sizeof l2, "Você tem a v%s.   " G_A " Atualizar     " G_B " Jogar sem atualizar",
+             have[0] == 'v' ? have + 1 : have);
+    {
+        char l1[128];
+        snprintf(l1, sizeof l1, "Nova versão disponível: %s", tag);
+        update_screen(l1, l2, -1);
+    }
+    if (!ask(pad))
+        goto out;
+
+    /* the game's files first (its NROs here, the shader pack), this
+     * launcher last, then the version */
+    for (i = 0; i <= s_ed_n + 1 && ok; i++) {
+        char name[128], url[1024], path[700];
+        const char *what = "O jogo";
+        long long size;
+        if (i < s_ed_n) {
+            const char *b = strrchr(s_ed_path[i], '/');
+            snprintf(name, sizeof name, "%s", b ? b + 1 : s_ed_path[i]);
+            snprintf(path, sizeof path, "%s", s_ed_path[i]);
+        } else if (i == s_ed_n) {
+            snprintf(name, sizeof name, "dkshaders.bin");
+            snprintf(path, sizeof path, "%s/dkshaders.bin", s_dir);
+            what = "Os shaders";
+        } else {
+            snprintf(name, sizeof name, LAUNCHER_DIR ".nro");
+            snprintf(path, sizeof path, "%s/" LAUNCHER_DIR ".nro", s_dir);
+            what = "O launcher";
+        }
+        if (!asset_of(js.p, name, url, sizeof url, &size))
+            continue;                    /* not in this release */
+        any = 1;
+        ok = upd_download(url, path, size, what);
+    }
+    if (ok && any) {
+        FILE *f = fopen(s_ver_path, "w");
+        if (f) {
+            fprintf(f, "%s\n", tag);
+            fclose(f);
+        }
+        snprintf(l2, sizeof l2, "Atualizado para %s.", tag);
+        update_screen("Pronto!", l2, 100);
+        svcSleepThread(1500000000ull);
+    } else {
+        update_screen("Não deu para atualizar.",
+                      "O jogo abre na versão que já está no cartão. Tente de novo na próxima vez.", -1);
+        svcSleepThread(3500000000ull);
+    }
+out:
+    free(js.p);
+    curl_global_cleanup();
+    sslExit();
+    socketExit();
+    nifmExit();
+}
+#endif
+
 int main(int argc, char **argv)
 {
     Framebuffer fb;
@@ -713,8 +1048,26 @@ int main(int argc, char **argv)
         FT_New_Memory_Face(s_ft, std.address, std.size, 0, &s_font);
     if (R_SUCCEEDED(plGetSharedFontByType(&ext, PlSharedFontType_NintendoExt)))
         FT_New_Memory_Face(s_ft, ext.address, ext.size, 0, &s_font_ext);
+#ifdef LAUNCHER_PUBLIC
+    /* The release: no options here (the game's own menu, + and R, has
+     * them); look for an update, then start the game. */
+    update_run(&fb, &pad);
+    if (s_ed_n && envHasNextLoad()) {
+        play = 1;
+    } else {
+        update_screen(s_ed_n ? "Abra pelo ícone do jogo no menu inicial."
+                             : "O jogo não está nesta pasta.",
+                      s_ed_n ? G_B " Sair"
+                             : "Coloque o " LAUNCHER_DIR "-usa.nro em sdmc:/switch/" LAUNCHER_DIR "/.   " G_B " Sair", -1);
+        ask(&pad);
+    }
+    quit = 1;
+    (void)env_save;                      /* the release keeps the game's settings as they are */
+    (void)cfg_save;
+#else
     if (!envHasNextLoad())
         message(T("Abra pelo hbmenu para poder iniciar o jogo.", "Open from hbmenu to start the game."));
+#endif
 
     while (appletMainLoop() && !quit) {
         u64 down, held;
@@ -791,9 +1144,11 @@ int main(int argc, char **argv)
         }
     }
 
+#ifndef LAUNCHER_PUBLIC
     if (s_dirty_opts || play || !s_line_n)
         env_save();
     cfg_save();
+#endif
     if (play) {
         char args[700];
         snprintf(args, sizeof args, "\"%s\"", s_ed_path[s_ed_cur]);

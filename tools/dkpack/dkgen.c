@@ -57,6 +57,7 @@ int main(int argc, char **argv)
         return 2;
     }
     nv2a_shader_vk = 1;
+    nv2a_shader_ffp_ext = 1;               /* texgen, texture matrices, lighting */
     for (a = 2; a < argc; a++) {
         FILE *f = fopen(argv[a], "rb");
         ProgRec r;

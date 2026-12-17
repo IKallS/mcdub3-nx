@@ -90,9 +90,13 @@ build_nsp() {
     key=${EDITION//-/_}                  # pal-es -> APP_TITLE_ID_pal_es
     [[ "$key" =~ ^[A-Za-z0-9_]+$ ]] || mc3_fail "edition '$EDITION': letters, digits, - and _ only"
     local tid_var="APP_TITLE_ID_$key" name_var="APP_NAME_$key"
-    TITLE_ID="${!tid_var:-}"
+    TITLE_ID="${NSP_TITLE_ID:-${!tid_var:-}}"
     NAME="${!name_var:-$APP_NAME}"
+    APP_AUTHOR="${NSP_AUTHOR:-$APP_AUTHOR}"
     NRO="$APP_NRO_DIR/$MC3_SD_DIR-$EDITION.nro"
+    # NSP_TARGET=launcher: start the launcher (<dir>.nro), which looks for an
+    # update and then starts the edition (the fork's release, 2026-12-17).
+    [ "${NSP_TARGET:-}" = launcher ] && NRO="$APP_NRO_DIR/$MC3_SD_DIR.nro"
     [[ "$TITLE_ID" =~ ^01[0-9a-f]{11}000$ ]] \
         || mc3_fail "config/$MC3_GAME/app.env: APP_TITLE_ID_$key missing or not 01xxxxxxxxxxx000"
     echo

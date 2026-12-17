@@ -94,6 +94,34 @@ finish of a race under deko3d. What the console runs showed:
   textures (DK26-28). Not memory then: open. Keep the pack off
   (`RECOMP_GL_HD_DIR` pointing nowhere) until it is found.
 
+Picture options added after DK28 (console test pending):
+
+- **Dynamic resolution** (`RECOMP_DK_DRS`, menu "Resolução dinâmica"):
+  surfaces drawn with a depth buffer (the 3D scene) keep their images and
+  draw into a fraction of them, from the frame's GPU timestamps against a
+  1/30 or 1/60 s budget. Viewport, scissors, the half-pixel snap, the
+  texture coordinates of render targets read as textures, cube copies and
+  the present all use the drawn part (`dw`, `dh`). A surface read before it
+  is drawn in a frame keeps the last frame's part.
+- **MSAA 2x/4x** (`RECOMP_DK_MSAA`, menu "Anti-aliasing"): the same
+  surfaces draw into a multisampled image (standard sample pattern,
+  colour compression) with a multisampled depth buffer, resolved into the
+  plain image before anything reads it.
+- **RCAS** removes noise (`FSR_RCAS_DENOISE`); with dynamic resolution and
+  FSR chosen, EASU scales the reduced picture up.
+
+Small DXT images (2026-12-17, DK37-DK59): the neon under the car showed a
+grid of dots or bars, the tyre marks yellow, blue or red stripes and the
+garage's HUD scrambled art, from the second race on and deko3d only (the
+OpenGL renderer drew them right). Reading the GPU's copy of each small
+texture back and comparing it with guest memory (`tex_verify`,
+`RECOMP_DK_TEXVERIFY=1`) showed it: a copy into a BCn image under 64
+texels a side comes out wrong from its second 64-byte block column on, and
+the copies of a mip chain's smaller levels land in level 0. 64x64 and up
+copy right. Those images now go decoded (BGRA8, every level). On the way:
+2D blits between surfaces (they were a stub), and a draw that samples the
+surface it draws into reads a copy made just before.
+
 Next: the HD pack abort; the two 384x240 post passes (~4.6 ms of GPU
 each); the executor's texture hashing; returning to the launcher from the
 game (hbloader cannot take the heap back yet; the in-game menu replaced

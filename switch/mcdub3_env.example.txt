@@ -49,6 +49,17 @@
 # Anti-aliasing of edges (FXAA), applied to the final picture.
 #RECOMP_GL_FXAA=1
 
+# deko3d builds, experimental: multisample anti-aliasing of the 3D scene,
+# 2 or 4 samples (1 = off). Little to see at 1.5x, and a white line at the
+# bottom of the picture (2026-12-11): not in the in-game menu.
+#RECOMP_DK_MSAA=1
+
+# deko3d builds: dynamic resolution. The lowest fraction of RECOMP_GL_SCALE
+# the 3D scene may be drawn at when the GPU cannot keep the frame rate
+# (0.75, 0.6, 0.5; 0 = off). It goes back up as soon as there is room. With
+# RECOMP_GL_UPSCALE=fsr the reduced picture is scaled up by FSR 1.0.
+#RECOMP_DK_DRS=0
+
 # Sharpening strength, 0 (off) .. 1 (CAS; with fsr below, RCAS).
 #RECOMP_GL_SHARPEN=0.5
 

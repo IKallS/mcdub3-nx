@@ -37,14 +37,22 @@ extern void nv2a_dk_set_fxaa(int on) __attribute__((weak));
 extern void nv2a_dk_set_sharpen(float k) __attribute__((weak));
 extern void nv2a_dk_set_aniso(int a) __attribute__((weak));
 extern void nv2a_dk_set_ui_scale(int k) __attribute__((weak));
+extern void nv2a_dk_set_drs(double lowest) __attribute__((weak));
 extern void nv2a_pb_set_cull(int on) __attribute__((weak));
 extern void xa2_set_master_volume(float v) __attribute__((weak));
 extern void xbox_vblank_set_hz(int hz) __attribute__((weak));
 extern void nv2a_dk_set_clocks(int on) __attribute__((weak));
+extern void nv2a_dk_set_texcheck(int fast) __attribute__((weak));
+extern void nv2a_pb_set_bulk(int on) __attribute__((weak));
+extern void nv2a_dk_capture(uint32_t delay) __attribute__((weak));
 extern void switch_log_flush_now(void) __attribute__((weak));
 
 #define W 720
+#ifdef MC3_PUBLIC
+#define H 420                    /* six rows and "leave" */
+#else
 #define H 700
+#endif
 
 /* ── Options ───────────────────────────────────────────────────────── */
 typedef struct { const char *val, *label; } Choice;
@@ -60,7 +68,9 @@ static const Choice ch_scale[] = {
 static const Choice ch_blur[] = {
     { "0", "Nenhum" }, { "1", "Baixo" }, { "2", "Médio" }, { "3", "Alto" }, { "4", "Original" } };
 static const Choice ch_fps[] = { { "60", "30 (original)" }, { "120", "60" } };
+static const Choice ch_texcheck[] = { { "0", "Completa" }, { "1", "Rápida" } };
 static const Choice ch_clocks[] = { { "0", "Sistema" }, { "1", "Máximo" } };
+static const Choice ch_capture[] = { { "0", "Não" }, { "1", "Ao fechar o menu" } };
 static const Choice ch_onoff[] = { { "0", "Desligado" }, { "1", "Ligado" } };
 static const Choice ch_upscale[] = { { "bilinear", "Bilinear" }, { "fsr", "FSR 1.0" } };
 static const Choice ch_sharp[] = {
@@ -69,17 +79,23 @@ static const Choice ch_sharp[] = {
 static const Choice ch_aniso[] = {
     { "1", "Desligado" }, { "2", "2x" }, { "4", "4x" }, { "8", "8x" }, { "16", "16x" } };
 static const Choice ch_ui[] = { { "1", "1x" }, { "2", "2x" }, { "3", "3x" } };
+static const Choice ch_drs[] = {
+    { "0", "Desligada" }, { "0.75", "Até 75%" }, { "0.6", "Até 60%" }, { "0.5", "Até 50%" } };
 static const Choice ch_volume[] = {
     { "0", "0%" }, { "10", "10%" }, { "20", "20%" }, { "30", "30%" }, { "40", "40%" },
     { "50", "50%" }, { "60", "60%" }, { "70", "70%" }, { "80", "80%" }, { "90", "90%" },
     { "100", "100%" } };
 #define N(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
-enum { O_SCALE, O_FPS, O_CLOCKS, O_UPSCALE, O_SHARP, O_FXAA, O_ANISO, O_UI, O_BLUR, O_OSD, O_CULL, O_VOLUME, O_N };
+enum { O_SCALE, O_DRS, O_FPS, O_CLOCKS, O_UPSCALE, O_SHARP, O_FXAA, O_ANISO, O_UI, O_BLUR,
+       O_OSD, O_CULL, O_TEXCHECK, O_BULK, O_CAPTURE, O_VOLUME, O_N };
 static Option s_opt[O_N] = {
     { "RECOMP_GL_SCALE", "Resolução",
       "Vale assim que o menu fecha. Mais alta: mais nítida e mais pesada.",
       ch_scale, N(ch_scale), 0, 0, 1 },
+    { "RECOMP_DK_DRS", "Resolução dinâmica",
+      "Baixa a resolução só quando a GPU não dá conta do FPS. Melhor com FSR.",
+      ch_drs, N(ch_drs), 0, 0, 1 },
     { "RECOMP_VBLANK_HZ", "Limite de FPS",
       "60: passa do limite de 30 do Xbox, até onde o Switch aguentar.",
       ch_fps, N(ch_fps), 0, 0, 1 },
@@ -110,12 +126,32 @@ static Option s_opt[O_N] = {
     { "RECOMP_CULL", "Descartar fora da tela",
       "O processador testa cada objeto antes de desenhar.",
       ch_onoff, N(ch_onoff), 1, 1, 1 },
+    { "RECOMP_DK_TEXFAST", "Checagem de texturas",
+      "Teste: Completa confere cada textura inteira (bem mais lenta).",
+      ch_texcheck, N(ch_texcheck), 1, 1, 1 },
+    { "RECOMP_PB_BULK", "Comandos em bloco",
+      "Teste: Desligado manda cada comando da GPU um por um (mais lento).",
+      ch_onoff, N(ch_onoff), 1, 1, 1 },
+    { "RECOMP_DK_CAPTURE", "Capturar frame",
+      "Teste: grava uma imagem e os detalhes do jogo 2 s depois de fechar o menu.",
+      ch_capture, N(ch_capture), 0, 0, 1 },
     { "RECOMP_AUDIO_VOLUME", "Volume",
       "Acima de 50% a música do jogo pode saturar.",
       ch_volume, N(ch_volume), 5, 5, 1 },
 };
-#define ROW_EXIT O_N             /* the last row: leave the game */
-#define ROWS (O_N + 1)
+/* The rows shown. The public build (MC3_PUBLIC, the release) shows six and
+ * holds every other option at its default, nv2a_menu_boot; the test build
+ * shows them all. */
+#ifdef MC3_PUBLIC
+static const int s_rows[] = { O_SCALE, O_CLOCKS, O_FXAA, O_ANISO, O_BLUR, O_OSD };
+#else
+static const int s_rows[] = { O_SCALE, O_DRS, O_FPS, O_CLOCKS, O_UPSCALE, O_SHARP, O_FXAA,
+                              O_ANISO, O_UI, O_BLUR, O_OSD, O_CULL, O_TEXCHECK, O_BULK,
+                              O_CAPTURE, O_VOLUME };
+#endif
+#define NROWS N(s_rows)
+#define ROW_EXIT NROWS           /* the last row: leave the game */
+#define ROWS (NROWS + 1)
 
 static int choice_of(const Option *o, const char *v)
 {
@@ -143,12 +179,38 @@ static void options_load(void)
     }
 }
 
+/* Before the game starts (src/switch_nx.c, after the settings file): in the
+ * public build every option it does not show is held at its default (60 fps,
+ * sharpening 5, ...), whatever an older settings file says, the volume
+ * excepted; the shown ones take their default when the file has none. */
+void nx_menu_boot(void)
+{
+#ifdef MC3_PUBLIC
+    int i, k;
+    s_opt[O_FPS].def = 1;                /* 60 fps */
+    s_opt[O_FXAA].def = 0;               /* off */
+    s_opt[O_BLUR].def = 1;               /* low */
+    s_opt[O_SCALE].def = 2;              /* 1.5x (1080x720) */
+    s_opt[O_CLOCKS].def = 1;             /* the highest */
+    s_opt[O_SHARP].def = 5;
+    for (i = 0; i < O_N; i++) {
+        const char *v = getenv(s_opt[i].key);
+        int shown = 0;
+        for (k = 0; k < (int)NROWS; k++)
+            shown |= s_rows[k] == i;
+        if ((!shown && i != O_VOLUME) || !v || !*v)
+            setenv(s_opt[i].key, s_opt[i].ch[s_opt[i].def].val, 1);
+    }
+#endif
+}
+
 /* One option changed: into the environment, and into the game now. */
 static void option_apply(int i)
 {
     const Option *o = &s_opt[i];
     const char *v = o->ch[o->cur].val;
     setenv(o->key, v, 1);
+    printf("[menu] %s=%s (%s)\n", o->key, v, o->ch[o->cur].label);
     switch (i) {
     case O_SCALE:  if (nv2a_dk_set_scale) nv2a_dk_set_scale(atof(v)); break;
     case O_BLUR:   if (nv2a_dk_set_blur) nv2a_dk_set_blur(atoi(v)); break;
@@ -158,9 +220,13 @@ static void option_apply(int i)
     case O_FXAA:   if (nv2a_dk_set_fxaa) nv2a_dk_set_fxaa(atoi(v)); break;
     case O_ANISO:  if (nv2a_dk_set_aniso) nv2a_dk_set_aniso(atoi(v)); break;
     case O_UI:     if (nv2a_dk_set_ui_scale) nv2a_dk_set_ui_scale(atoi(v)); break;
+    case O_DRS:    if (nv2a_dk_set_drs) nv2a_dk_set_drs(atof(v)); break;
     case O_CULL:   if (nv2a_pb_set_cull) nv2a_pb_set_cull(atoi(v)); break;
     case O_FPS:    if (xbox_vblank_set_hz) xbox_vblank_set_hz(atoi(v)); break;
     case O_CLOCKS: if (nv2a_dk_set_clocks) nv2a_dk_set_clocks(atoi(v)); break;
+    case O_TEXCHECK: if (nv2a_dk_set_texcheck) nv2a_dk_set_texcheck(atoi(v)); break;
+    case O_BULK:   if (nv2a_pb_set_bulk) nv2a_pb_set_bulk(atoi(v)); break;
+    case O_CAPTURE: if (nv2a_dk_capture && atoi(v)) nv2a_dk_capture(120); break;
     default: break;                          /* the volume: as the menu closes */
     }
 }
@@ -315,12 +381,12 @@ static void draw(void)
     text(32, 52, 28, fg, "Midnight Club 3");
     text(32 + text_w(28, "Midnight Club 3 "), 52, 20, dim, "jogo pausado");
     rect(32, 66, W - 64, 1, dim, 120);
-    for (i = 0; i < ROWS; i++, y += 38) {
+    for (i = 0; i < ROWS; i++, y += 34) {
         int sel = i == s_sel;
         if (sel)
-            rect(20, y - 27, W - 40, 36, accent, 70);
-        if (i < O_N) {
-            const Option *o = &s_opt[i];
+            rect(20, y - 25, W - 40, 33, accent, 70);
+        if (i < NROWS) {
+            const Option *o = &s_opt[s_rows[i]];
             char v[64];
             snprintf(v, sizeof v, "<  %s  >", o->ch[o->cur].label);
             text(40, y, 20, sel ? fg : dim, o->label);
@@ -330,8 +396,8 @@ static void draw(void)
         }
     }
     rect(32, H - 70, W - 64, 1, dim, 120);
-    if (s_sel < O_N)
-        text(40, H - 44, 17, dim, s_opt[s_sel].hint);
+    if (s_sel < NROWS)
+        text(40, H - 44, 17, dim, s_opt[s_rows[s_sel]].hint);
     else
         text(40, H - 44, 17, dim, "Fecha o jogo. O que não foi salvo se perde.");
     {
@@ -435,11 +501,11 @@ int nx_menu_frame(const uint32_t **px, int *w, int *h, int *dirty)
         s_confirm = 0;
         s_dirty = 1;
     }
-    if (s_sel < O_N && (down & (HidNpadButton_AnyLeft | HidNpadButton_AnyRight | HidNpadButton_A))) {
-        Option *o = &s_opt[s_sel];
+    if (s_sel < NROWS && (down & (HidNpadButton_AnyLeft | HidNpadButton_AnyRight | HidNpadButton_A))) {
+        Option *o = &s_opt[s_rows[s_sel]];
         int step = (down & HidNpadButton_AnyLeft) ? -1 : 1;
         o->cur = (o->cur + step + o->n) % o->n;
-        option_apply(s_sel);
+        option_apply(s_rows[s_sel]);
         s_dirty = 1;
     }
     if (s_sel == ROW_EXIT && (down & HidNpadButton_A)) {

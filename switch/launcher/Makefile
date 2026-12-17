@@ -25,6 +25,10 @@ LAUNCHER_TITLE    ?= $(APP_TITLE)
 LAUNCHER_SUBTITLE ?=
 LAUNCHER_APP      ?= mcdub3
 LAUNCHER_DIR      ?= mcdub3-nx
+# UPDATE_REPO=<owner>/<repo>: look for updates in that GitHub repository's
+# releases; PUBLIC=1: the release's launcher (the updater, then the game).
+UPDATE_REPO       ?=
+PUBLIC            ?= 0
 
 ARCH     := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 CFLAGS   := -g -Wall -Wextra -Wno-unused-parameter -O2 -ffunction-sections $(ARCH) $(DEFINES) \
@@ -36,6 +40,13 @@ CFLAGS   := -g -Wall -Wextra -Wno-unused-parameter -O2 -ffunction-sections $(ARC
 ASFLAGS  := -g $(ARCH)
 LDFLAGS   = -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 LIBS     := $(shell $(DEVKITPRO)/portlibs/switch/bin/aarch64-none-elf-pkg-config --libs freetype2) -lnx -lm
+ifneq ($(strip $(UPDATE_REPO)),)
+CFLAGS   += -DLAUNCHER_UPDATE_REPO='"$(UPDATE_REPO)"'
+LIBS     := -lcurl -lz $(LIBS)
+endif
+ifeq ($(PUBLIC),1)
+CFLAGS   += -DLAUNCHER_PUBLIC=1
+endif
 LIBDIRS  := $(PORTLIBS) $(LIBNX)
 
 ifneq ($(BUILD),$(notdir $(CURDIR)))

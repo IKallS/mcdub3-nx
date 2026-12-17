@@ -259,6 +259,14 @@ in nfsu2-sw's README (Configuration section); the toolkit is the same.
   with the disc, label mcdub3-disc) -> switch-release.yml (environment
   `release`, approval). NROs are mcdub3-nx-<edition>.nro; the boot check
   (MC3_XBE_SIZE / MC3_XBE_FNV64 in config/<game>/xbe_facts.h) refuses another XBE.
+- The fork's releases (IKallS/mcdub3-nx, from v1.2.0, 2026-12-17): Remix USA,
+  deko3d, built locally with `bash switch/release_fork.sh` (the game with
+  MC3_PUBLIC=ON: the short in-game menu, every other option held at its
+  default by nx_menu_boot; the launcher with PUBLIC=1 + UPDATE_REPO: the
+  updater, which reads the release's assets by name; the NSP forwards to the
+  launcher, title 01ceb51e4169d000). Tag v<APP_VERSION>; attach both NROs,
+  dkshaders.bin, the zip and the NSP. Without MC3_PUBLIC: the test build
+  (every menu option), never published.
 
 - Career race crash (found 2026-10-21, fixed 2026-10-22; every career race,
   every host): the race-event listener sub_0023D630 leaves through `jne`

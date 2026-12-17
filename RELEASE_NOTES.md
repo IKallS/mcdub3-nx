@@ -1,5 +1,36 @@
 # Release notes
 
+## v1.2.0 (fork IKallS/mcdub3-nx)
+
+**Remix USA no Switch com o renderizador deko3d, instalável como NSP e com atualização automática.** Esta versão é do fork [IKallS/mcdub3-nx](https://github.com/IKallS/mcdub3-nx), continuação do projeto original (arquivado em 2026-11-18). Por enquanto só para *Midnight Club 3: DUB Edition Remix*, disco **NTSC-U (USA)**.
+
+> [!WARNING]
+> **Nenhum arquivo do jogo vem incluído.** Você precisa do seu próprio disco de Xbox.
+
+### Instalação
+
+1. Baixe `mcdub3remix-nx-1.2.0.zip` e extraia na raiz do cartão SD. A pasta `switch/` dele se junta à que já existe no cartão.
+2. Copie os arquivos do seu disco (o `default.xbe` e todas as outras pastas e arquivos) para `sdmc:/switch/mcdub3remix-nx/game-usa/`.
+3. Instale o `mcdub3remix-nx-usa-1.2.0.nsp` com o seu instalador de sempre (DBI, Tinfoil, ...). Ele cria o ícone do jogo no menu inicial.
+4. Abra pelo ícone. Antes do jogo abre uma tela curta que procura atualização (veja abaixo) e depois o jogo começa.
+
+Precisa de um Switch com CFW (Atmosphère).
+
+### Novidades
+
+- **Renderizador deko3d.** A API gráfica nativa do Switch, no lugar do OpenGL, com resolução de 1x a 2x.
+- **Corrigido:** o neon embaixo do carro aparecia quadriculado ou em listras, e as marcas de pneu saíam em faixas azuis, amarelas ou vermelhas a partir da 2ª corrida. Também corrigidos os ícones, os botões e o nome do carro na garagem. A causa: a cópia para a GPU das texturas comprimidas com menos de 64 pixels de lado saía errada. Agora elas vão descomprimidas.
+- **Menu dentro do jogo:** aperte **+ e R** durante o jogo. Opções:
+  - Resolução
+  - Clocks do console
+  - FXAA (padrão: desligado)
+  - Filtro anisotrópico
+  - Desfoque de velocidade (padrão: baixo)
+  - FPS na tela (padrão: desligado)
+
+  O jogo roda com limite de 60 FPS (o Xbox era 30) e nitidez fixa.
+- **Atualização automática:** ao abrir pelo ícone, o jogo confere se saiu uma versão nova aqui no GitHub. Se saiu, pergunta: **A** baixa e instala, **B** joga sem atualizar. Sem internet, abre o jogo direto.
+
 ## v1.1.0
 
 **Headlight beams in both games, and the first Android beta.** At night your car finally lights up the road ahead and we're releasing the Android version for further testing.

@@ -181,6 +181,12 @@ if(MC3_DEKO3D)
     if(NINTENDO_SWITCH)
         # The in-game menu (+ and R), drawn with FreeType from the system font.
         target_sources(${PROJECT_NAME} PRIVATE src/nx_menu.c)
+        # MC3_PUBLIC=ON: the release's short menu (six options, the rest held
+        # at their defaults); OFF: every option, for testing.
+        option(MC3_PUBLIC "Public release: the short in-game menu" OFF)
+        if(MC3_PUBLIC)
+            set_source_files_properties(src/nx_menu.c PROPERTIES COMPILE_DEFINITIONS MC3_PUBLIC=1)
+        endif()
         find_package(PkgConfig REQUIRED)
         pkg_check_modules(MC3_FT REQUIRED freetype2)
         target_include_directories(${PROJECT_NAME} PRIVATE ${MC3_FT_INCLUDE_DIRS})

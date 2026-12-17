@@ -34,6 +34,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 
 #ifndef MC3_APP
 #  define MC3_APP "mcdub3"
@@ -120,9 +123,51 @@ static volatile int s_writer_on;
 /* Write what is waiting to the card. Under s_file_lock only: s_head is read
  * under the ring lock, the copy out happens without it (the writer is the
  * only one advancing s_tail, and producers never pass it). */
+/* RECOMP_LOG_UDP=<pc ip>:<port>: every block the writer drains also goes
+ * to the PC as UDP datagrams, to follow a run live (2026-12-13). Read once
+ * the settings are in the environment; the card file is still complete
+ * (datagrams lost in a burst are only lost to the live view). */
+static int s_udp_fd = -1, s_udp_tries;
+static struct sockaddr_in s_udp_to;
+
+static void log_udp_setup(void)
+{
+    const char *e;
+    char host[64], *colon;
+    if (s_udp_fd >= 0 || !s_sockets || s_udp_tries > 50)
+        return;
+    s_udp_tries++;
+    e = getenv("RECOMP_LOG_UDP");
+    if (!e || !*e)
+        return;
+    snprintf(host, sizeof host, "%s", e);
+    colon = strchr(host, ':');
+    memset(&s_udp_to, 0, sizeof s_udp_to);
+    s_udp_to.sin_family = AF_INET;
+    s_udp_to.sin_port = htons(colon ? (u16)atoi(colon + 1) : 28771);
+    if (colon) *colon = 0;
+    if (inet_pton(AF_INET, host, &s_udp_to.sin_addr) != 1) {
+        s_udp_tries = 99;
+        return;
+    }
+    s_udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    s_udp_tries = 99;
+}
+
+static void log_udp_send(const char *p, size_t n)
+{
+    while (s_udp_fd >= 0 && n) {
+        size_t k = n > 1400 ? 1400 : n;
+        sendto(s_udp_fd, p, k, MSG_DONTWAIT, (struct sockaddr *)&s_udp_to, sizeof s_udp_to);
+        p += k;
+        n -= k;
+    }
+}
+
 static void log_drain(void)
 {
     u64 head, tail;
+    log_udp_setup();
     mutexLock(&s_file_lock);
     mutexLock(&s_ring_lock);
     head = s_head;
@@ -133,6 +178,7 @@ static void log_drain(void)
         if (n > LOG_RING - at) n = LOG_RING - at;
         if (s_log_fd >= 0 && write(s_log_fd, s_ring + at, (size_t)n) < 0)
             break;
+        log_udp_send(s_ring + at, (size_t)n);
         tail += n;
     }
     mutexLock(&s_ring_lock);
@@ -322,6 +368,8 @@ static void log_flush(void)
 /* Settings file                                                       */
 /* ------------------------------------------------------------------ */
 
+void nx_menu_boot(void);             /* src/nx_menu.c */
+
 static void env_file_apply(void)
 {
     char line[512];
@@ -468,6 +516,7 @@ void switch_boot(void)
            appletGetAppletType() == AppletType_Application
                ? "title takeover" : "applet mode: expect too little memory");
     env_file_apply();
+    nx_menu_boot();                      /* the public build: its fixed options */
     /* Keep the console awake through long loads and movies. */
     appletSetMediaPlaybackState(true);
     /* Video capture (the Capture button's 30 s clips): with VideoCapture
