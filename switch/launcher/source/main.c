@@ -206,7 +206,13 @@ static int  s_ed_n, s_ed_cur;
 static void find_dir(int argc, char **argv)
 {
     char *slash;
+    /* LAUNCHER_FIXED_DIR: a launcher kept outside the game's folder (a private
+     * test copy at sdmc:/switch/) still looks in sdmc:/switch/<dir>/. */
+#ifdef LAUNCHER_FIXED_DIR
+    if (0) {
+#else
     if (argc > 0 && argv[0] && !strncmp(argv[0], "sdmc:/", 6)) {
+#endif
         snprintf(s_dir, sizeof s_dir, "%s", argv[0]);
         slash = strrchr(s_dir, '/');
         if (slash) *slash = 0;

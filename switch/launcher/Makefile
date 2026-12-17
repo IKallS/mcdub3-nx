@@ -29,6 +29,7 @@ LAUNCHER_DIR      ?= mcdub3-nx
 # releases; PUBLIC=1: the release's launcher (the updater, then the game).
 UPDATE_REPO       ?=
 PUBLIC            ?= 0
+FIXED_DIR         ?= 0
 
 ARCH     := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 CFLAGS   := -g -Wall -Wextra -Wno-unused-parameter -O2 -ffunction-sections $(ARCH) $(DEFINES) \
@@ -43,6 +44,9 @@ LIBS     := $(shell $(DEVKITPRO)/portlibs/switch/bin/aarch64-none-elf-pkg-config
 ifneq ($(strip $(UPDATE_REPO)),)
 CFLAGS   += -DLAUNCHER_UPDATE_REPO='"$(UPDATE_REPO)"'
 LIBS     := -lcurl -lz $(LIBS)
+endif
+ifeq ($(FIXED_DIR),1)
+CFLAGS   += -DLAUNCHER_FIXED_DIR=1
 endif
 ifeq ($(PUBLIC),1)
 CFLAGS   += -DLAUNCHER_PUBLIC=1

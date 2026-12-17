@@ -1,6 +1,6 @@
 <p align="center"><img src="logo.png" alt="Midnight Club 3: DUB Edition (Remix)" width="500"></p>
 
-<p align="center"><img src="https://img.shields.io/badge/version-0.3.0-blue.svg"> <img src="https://img.shields.io/badge/Nintendo%20Switch-21.0.0-orange?logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPGcgZmlsbD0iI2ZmZiI%2BPHBhdGggZD0iTTkuNSAxLjVINi4yQTQuNyA0LjcgMCAwIDAgMS41IDYuMnYxMS42YTQuNyA0LjcgMCAwIDAgNC43IDQuN2gzLjN6TTggM3YxOEg2LjJBMy4yIDMuMiAwIDAgMSAzIDE3LjhWNi4yQTMuMiAzLjIgMCAwIDEgNi4yIDN6Ii8%2BPGNpcmNsZSBjeD0iNS44IiBjeT0iNy40IiByPSIxLjkiLz48cGF0aCBkPSJNMTQuNSAxLjVoMy4zYTQuNyA0LjcgMCAwIDEgNC43IDQuN3YxMS42YTQuNyA0LjcgMCAwIDEtNC43IDQuN2gtMy4zeiIvPjwvZz48Y2lyY2xlIGN4PSIxOC4yIiBjeT0iMTQuNiIgcj0iMS45IiBmaWxsPSIjNTU1Ii8%2BPC9zdmc%2BCg%3D%3D"> <img src="https://img.shields.io/badge/Mac-%20Sequoia%2015.6-green?logo=apple"> <img src="https://img.shields.io/badge/Linux-Ubuntu 22.04-purple?logo=linux"> <img src="https://img.shields.io/badge/Android-15-yellow?logo=android"> <img src="https://img.shields.io/badge/Windows-11-blue?logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPHBhdGggZmlsbD0iI2ZmZiIgZD0iTTIgMmg5LjV2OS41SDJ6TTEyLjUgMkgyMnY5LjVoLTkuNXpNMiAxMi41aDkuNVYyMkgyek0xMi41IDEyLjVIMjJWMjJoLTkuNXoiLz48L3N2Zz4K"> <img src="https://img.shields.io/badge/OpenGL-renderer-blue?logo=opengl"></p>
+<p align="center"><img src="https://img.shields.io/badge/version-1.2.0-blue.svg"> <img src="https://img.shields.io/badge/Nintendo%20Switch-21.0.0-orange?logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPGcgZmlsbD0iI2ZmZiI%2BPHBhdGggZD0iTTkuNSAxLjVINi4yQTQuNyA0LjcgMCAwIDAgMS41IDYuMnYxMS42YTQuNyA0LjcgMCAwIDAgNC43IDQuN2gzLjN6TTggM3YxOEg2LjJBMy4yIDMuMiAwIDAgMSAzIDE3LjhWNi4yQTMuMiAzLjIgMCAwIDEgNi4yIDN6Ii8%2BPGNpcmNsZSBjeD0iNS44IiBjeT0iNy40IiByPSIxLjkiLz48cGF0aCBkPSJNMTQuNSAxLjVoMy4zYTQuNyA0LjcgMCAwIDEgNC43IDQuN3YxMS42YTQuNyA0LjcgMCAwIDEtNC43IDQuN2gtMy4zeiIvPjwvZz48Y2lyY2xlIGN4PSIxOC4yIiBjeT0iMTQuNiIgcj0iMS45IiBmaWxsPSIjNTU1Ii8%2BPC9zdmc%2BCg%3D%3D"> <img src="https://img.shields.io/badge/Mac-%20Sequoia%2015.6-green?logo=apple"> <img src="https://img.shields.io/badge/Linux-Ubuntu 22.04-purple?logo=linux"> <img src="https://img.shields.io/badge/Android-15-yellow?logo=android"> <img src="https://img.shields.io/badge/Windows-11-blue?logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPHBhdGggZmlsbD0iI2ZmZiIgZD0iTTIgMmg5LjV2OS41SDJ6TTEyLjUgMkgyMnY5LjVoLTkuNXpNMiAxMi41aDkuNVYyMkgyek0xMi41IDEyLjVIMjJWMjJoLTkuNXoiLz48L3N2Zz4K"> <img src="https://img.shields.io/badge/OpenGL-renderer-blue?logo=opengl"></p>
 
 The original Xbox release of *Midnight Club 3: DUB Edition* and *Midnight Club 3: DUB Edition Remix*, recompiled and lifted instruction by instruction to C with [xboxrecomp](https://github.com/sp00nznet/xboxrecomp) and compiled natively for the Nintendo Switch, Linux, macOS and Windows without the requirement of emulation.
 
@@ -48,26 +48,59 @@ Playing on Mac or Linux, 30 FPS is consistently achieved with 5x upscale setting
 
 ### Nintendo Switch
 
-Visit the [installation](https://laureladastra.github.io/mcdub3-homepage/) page for a guided experience or manually package the folder by downloading the files from our [releases](https://github.com/laureladastra/mcdub3-nx/releases) and organise the folder according to the following hierarchy:
+> **Versão deste fork: [v1.2.0](https://github.com/IKallS/mcdub3-nx/releases/latest)**, por IKallS. Só a edição **Remix USA**. Renderizador deko3d, 60 FPS, menu no jogo e atualização automática.
+
+**Você precisa de:**
+- Um Switch com CFW (Atmosphère) e um instalador de NSP (DBI, Tinfoil ou Goldleaf).
+- Os arquivos do seu disco de *Midnight Club 3: DUB Edition Remix* do Xbox, versão **USA** (a pasta que tem o `default.xbe`). Nenhum arquivo do jogo vem no pacote.
+
+**Instalação:**
+1. Baixe da [página da versão](https://github.com/IKallS/mcdub3-nx/releases/latest):
+   - `mcdub3remix-nx-1.2.0.zip`
+   - `mcdub3remix-nx-usa-1.2.0.nsp`
+2. Extraia o zip na **raiz** do cartão SD. Ele cria a pasta `switch/mcdub3remix-nx/`.
+3. Copie os arquivos do disco para `switch/mcdub3remix-nx/game-usa/`. O `default.xbe` tem que ficar direto nessa pasta, não numa subpasta.
+4. Instale o `.nsp` pelo DBI, Tinfoil ou Goldleaf.
+5. Abra pelo ícone **Midnight Club 3** no menu inicial. Não abra pelo álbum: o jogo precisa de toda a memória do console.
 
 ```
-
-SD card (sdmc:)
+SD (sdmc:)
 └── switch/
-    ├── mcdub3-nx/                    ← DUB Edition
-    │   ├── mcdub3-nx-usa.nro
-    │   ├── mcdub3-nx-eur.nro
-    │   ├── game-usa/                 ← USA disc
-    │   └── game-eur/                 ← European disc
-    │
-    └── mcdub3remix-nx/               ← Dub Edition Remix
-        ├── mcdub3remix-nx-usa.nro
-        ├── mcdub3remix-nx-eur.nro
-        ├── game-usa/                 ← USA disc
-        └── game-eur/                 ← European disc
+    └── mcdub3remix-nx/
+        ├── mcdub3remix-nx.nro        ← atualizador (o ícone abre este)
+        ├── mcdub3remix-nx-usa.nro    ← o jogo
+        ├── dkshaders.bin
+        ├── version.txt
+        └── game-usa/                 ← arquivos do disco (default.xbe aqui)
 ```
 
-Copy the game files to the `/game` directory within this folder. Move this folder to `sdmc:/switch/mcdub3-nx/` on the Nintendo Switch. Install the .nsp to get a plug-and-play experience.
+**No jogo:** aperte **+ e R** juntos para abrir o menu de opções:
+- Resolução
+- Clocks
+- FXAA
+- Filtro anisotrópico
+- Desfoque de velocidade
+- FPS na tela
+
+**Atualizações:** ao abrir o ícone, o jogo confere se há versão nova neste GitHub. Se houver, pergunta se você quer atualizar (**A** atualiza, **B** joga assim mesmo). Sem internet, o jogo abre direto.
+
+**Problemas comuns:**
+- **Erro ao abrir o jogo** ou tela preta: confira se o `default.xbe` está em `switch/mcdub3remix-nx/game-usa/`.
+- **O jogo fecha ao abrir:** abra pelo ícone do menu inicial, não pelo álbum.
+- **Seus saves** ficam em `switch/mcdub3remix-nx/save/`.
+
+<details>
+<summary>English</summary>
+
+Download `mcdub3remix-nx-1.2.0.zip` and `mcdub3remix-nx-usa-1.2.0.nsp` from the [latest release](https://github.com/IKallS/mcdub3-nx/releases/latest).
+
+1. Extract the zip to the root of the SD card.
+2. Copy your **USA** Remix disc files, the folder with `default.xbe`, to `switch/mcdub3remix-nx/game-usa/`.
+3. Install the NSP.
+4. Launch from the home menu icon, not from the album.
+
+Press **+ and R** in game for the options menu. The icon checks this repository for updates before starting the game.
+</details>
 
 ### Android
 
