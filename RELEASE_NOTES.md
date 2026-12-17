@@ -2,7 +2,7 @@
 
 ## v1.2.0 (fork IKallS/mcdub3-nx)
 
-**Remix USA no Switch com o renderizador deko3d, instalável como NSP e com atualização automática.** Esta versão é do fork [IKallS/mcdub3-nx](https://github.com/IKallS/mcdub3-nx), continuação do projeto original (arquivado em 2026-11-18). Por enquanto só para *Midnight Club 3: DUB Edition Remix*, disco **NTSC-U (USA)**.
+**Remix USA no Switch com o renderizador deko3d, instalável como NSP e com atualização automática.** Esta versão é do fork [IKallS/mcdub3-nx](https://github.com/IKallS/mcdub3-nx), que continua o projeto original de Laure Ladastra (arquivado em 2026-11-18). Por enquanto só para *Midnight Club 3: DUB Edition Remix*, disco **NTSC-U (USA)**.
 
 > [!WARNING]
 > **Nenhum arquivo do jogo vem incluído.** Você precisa do seu próprio disco de Xbox.
@@ -12,24 +12,41 @@
 1. Baixe `mcdub3remix-nx-1.2.0.zip` e extraia na raiz do cartão SD. A pasta `switch/` dele se junta à que já existe no cartão.
 2. Copie os arquivos do seu disco (o `default.xbe` e todas as outras pastas e arquivos) para `sdmc:/switch/mcdub3remix-nx/game-usa/`.
 3. Instale o `mcdub3remix-nx-usa-1.2.0.nsp` com o seu instalador de sempre (DBI, Tinfoil, ...). Ele cria o ícone do jogo no menu inicial.
-4. Abra pelo ícone. Antes do jogo abre uma tela curta que procura atualização (veja abaixo) e depois o jogo começa.
+4. Abra pelo ícone. O jogo confere se há atualização e começa.
 
 Precisa de um Switch com CFW (Atmosphère).
 
 ### Novidades
 
-- **Renderizador deko3d.** A API gráfica nativa do Switch, no lugar do OpenGL, com resolução de 1x a 2x.
-- **Corrigido:** o neon embaixo do carro aparecia quadriculado ou em listras, e as marcas de pneu saíam em faixas azuis, amarelas ou vermelhas a partir da 2ª corrida. Também corrigidos os ícones, os botões e o nome do carro na garagem. A causa: a cópia para a GPU das texturas comprimidas com menos de 64 pixels de lado saía errada. Agora elas vão descomprimidas.
-- **Menu dentro do jogo:** aperte **+ e R** durante o jogo. Opções:
-  - Resolução
-  - Clocks do console
-  - FXAA (padrão: desligado)
-  - Filtro anisotrópico
-  - Desfoque de velocidade (padrão: baixo)
-  - FPS na tela (padrão: desligado)
+**Gráficos**
+- **Renderizador deko3d:** a API gráfica nativa do Switch, no lugar do OpenGL, com resolução de 1x a 2x (padrão 1.5x, 1080x720).
+- **Corrigido: neon embaixo do carro.** A partir da 2ª corrida ele aparecia quadriculado, em pontos ou em listras.
+- **Corrigido: marcas de pneu.** Saíam em faixas azuis, amarelas ou vermelhas, e agora são escuras, como no Xbox.
+- **Corrigido: garagem.** Os ícones, os botões e o nome do carro apareciam com a arte embaralhada. A causa desses três: a cópia para a GPU das texturas comprimidas com menos de 64 pixels de lado saía errada. Agora elas vão descomprimidas.
+- **Corrigido:** letras embaralhadas nos títulos do mapa e da garagem, e ícones 3D da garagem que sumiam em alguns ângulos de câmera.
+- As cópias de imagem que o jogo pede para a GPU, que antes eram ignoradas, agora são feitas.
+- Nitidez (RCAS) que não realça o granulado da imagem.
 
-  O jogo roda com limite de 60 FPS (o Xbox era 30) e nitidez fixa.
+**Desempenho**
+- **Limite de 60 FPS** (o Xbox era 30). As corridas continuam no tempo real acima de 30 FPS.
+- **Clocks do console** ajustáveis: no máximo, CPU 1785 MHz, GPU 768 MHz (921 na base) e RAM 1600 MHz.
+- Comandos da GPU processados em bloco, descarte mais rápido do que está fora da tela e conferência de texturas mais leve.
+
+**Menu dentro do jogo (+ e R)**
+- Resolução
+- Clocks do console
+- FXAA (padrão: desligado)
+- Filtro anisotrópico
+- Desfoque de velocidade (padrão: baixo)
+- FPS na tela (padrão: desligado)
+
+O menu pausa o jogo, e as mudanças valem na hora.
+
+**Instalação e atualização**
+- **NSP:** um ícone no menu inicial que abre o jogo como aplicativo, com toda a memória.
 - **Atualização automática:** ao abrir pelo ícone, o jogo confere se saiu uma versão nova aqui no GitHub. Se saiu, pergunta: **A** baixa e instala, **B** joga sem atualizar. Sem internet, abre o jogo direto.
+
+— IKallS
 
 ## v1.1.0
 
