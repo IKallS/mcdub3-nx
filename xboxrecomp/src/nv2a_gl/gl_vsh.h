@@ -12,6 +12,9 @@ int nv2a_gl_vsh_program(const uint32_t (*prog)[4], uint32_t slots,
 
 /* Nonzero: emit Vulkan GLSL (nv2a_vk). Set once, before the first shader. */
 extern int nv2a_shader_vk;
+/* deko3d: the fixed-function shader with texgen, texture matrices and
+ * lighting (gl_vsh.c, nv2a_gl_vsh_fixed). */
+extern int nv2a_shader_ffp_ext;
 
 /* Declarations and helpers every vertex shader starts with. */
 const char *nv2a_gl_vsh_prelude(void);

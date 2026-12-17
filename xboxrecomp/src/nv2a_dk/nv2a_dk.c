@@ -69,6 +69,8 @@ static struct {
     uint64_t ns_out, ns_fence;
     uint64_t gpu_ns, gpu_post_ns, gpu_frames;   /* GPU timestamps (frame_begin) */
     uint64_t mip_texs;                          /* textures made with their mip chain */
+    uint64_t hashed;                            /* bytes through bytes_hash_full */
+    uint32_t scrub_stale;                       /* tex_scrub: stale images found */
 } s_st;
 static uint64_t s_out_mark;
 
@@ -146,6 +148,7 @@ typedef struct {
  * and the frame's descriptor cache (desc_add) starts over. */
 static uint32_t s_img_gen;
 static uint32_t s_img_levels;   /* the next img_make's mip levels (0 = 1); it goes back to 0 */
+static DkMsMode s_img_ms;       /* the next img_make's samples (render targets); back to 1x */
 
 static int img_make(DkImg *o, uint32_t w, uint32_t h, uint32_t layers, DkImageFormat fmt,
                     uint32_t flags, uint32_t mem_flags)
@@ -162,6 +165,8 @@ static int img_make(DkImg *o, uint32_t w, uint32_t h, uint32_t layers, DkImageFo
     lm.dimensions[1] = h;
     lm.mipLevels = s_img_levels > 1 ? s_img_levels : 1;
     s_img_levels = 0;
+    lm.msMode = s_img_ms;
+    s_img_ms = DkMsMode_1x;
     if (layers == 6) {
         lm.type = DkImageType_Cubemap;
         lm.dimensions[2] = 6;
@@ -448,6 +453,51 @@ static void tt_add(uint32_t key, uint32_t w, uint32_t h, uint64_t ns, uint32_t d
     s_tt[i].binds++;
 }
 
+/* Dynamic resolution's fraction from a frame's GPU time (see big_scene). */
+static double s_drs_min;                /* the lowest fraction; 0: off */
+static double s_drs_k = 1.0;            /* the fraction drawn this frame */
+static double s_drs_budget = 1000.0 / 30.0;
+static uint64_t s_drs_sum, s_drs_n;     /* for the perf report: percent, frames */
+
+static void drs_update(double gpu_ms)
+{
+    static double ema;
+    static uint32_t n, hold;
+    double k;
+    s_drs_sum += (uint64_t)(s_drs_k * 100.0 + 0.5);
+    s_drs_n++;
+    if (s_drs_min <= 0.0) {
+        s_drs_k = 1.0;
+        return;
+    }
+    if (n++ % 120 == 0) {
+        const char *e = getenv("RECOMP_VBLANK_HZ");      /* the menu's "Limite de FPS" sets it */
+        s_drs_budget = e && atoi(e) > 61 ? 1000.0 / 60.0 : 1000.0 / 30.0;
+    }
+    ema = ema > 0.0 ? ema * 0.85 + gpu_ms * 0.15 : gpu_ms;
+    if (hold) {
+        hold--;
+        return;
+    }
+    k = s_drs_k;
+    if (ema > s_drs_budget * 0.90) {
+        /* GPU time goes about with the pixels, k squared */
+        k = s_drs_k * sqrt(s_drs_budget * 0.80 / ema);
+        if (k > s_drs_k - 0.05)
+            k = s_drs_k - 0.05;
+    } else if (ema < s_drs_budget * 0.70) {
+        k = s_drs_k + 0.05;
+    }
+    k = floor(k * 20.0 + 0.5) / 20.0;
+    if (k < s_drs_min) k = s_drs_min;
+    if (k > 1.0) k = 1.0;
+    if (k != s_drs_k) {
+        s_drs_k = k;
+        hold = 20;
+        ema = 0.0;
+    }
+}
+
 static void frame_begin(void)
 {
     s_f = &s_fr[s_fi];
@@ -463,6 +513,7 @@ static void frame_begin(void)
         const volatile uint64_t *ts = (const volatile uint64_t *)dkMemBlockGetCpuAddr(s_f->ts_mem);
         uint64_t a = ts[1], b = ts[3], c = ts[5];
         if (c > a && c - a < 1000000000ull) {
+            drs_update(dkTimestampToNs(c - a) / 1e6);
             s_st.gpu_ns += dkTimestampToNs(c - a);
             if (b >= a && b <= c)
                 s_st.gpu_post_ns += dkTimestampToNs(c - b);
@@ -591,22 +642,40 @@ static void *ring_alloc(uint32_t size, uint32_t align, DkGpuAddr *gpu)
 /* ── Surfaces ─────────────────────────────────────────────────────── */
 
 /* w, h: the surface in the title's pixels; pw, ph: the image (times the
- * render scale). As nv2a_vk.c. */
+ * render scale). As nv2a_vk.c. dw, dh: the part of the image drawn into,
+ * pw x ph times the dynamic resolution's fraction when it was last drawn
+ * (surf_dyn): what samplers and the present read. ms: the multisampled
+ * image draws go to when MSAA is on, resolved into im before im is read
+ * (surf_resolve; rgen: the gen resolved). */
 typedef struct {
     uint32_t va, w, h, pw, ph;
     uint32_t vw, vw_frame;     /* drawn width (clip) of the frame: what is shown */
     DkImg    im;
     uint32_t used, gen;
     uint32_t aa_sx, aa_sy;
+    uint32_t dw, dh, dyn_frame;
+    int      zseen;            /* drawn with a depth buffer: a 3D scene */
+    DkImg    ms;
+    uint32_t ms_samples, rgen;
+    /* drawn: the frame last drawn into; ghash: the guest's bytes under it
+     * then (sampled), checked_at: when surf_stale last looked (DK51). */
+    uint32_t drawn, ghash, checked_at;
 } DkSurf;
 
 typedef struct {
-    uint32_t va, pw, ph;
+    uint32_t va, pw, ph, ms;
     DkImg    im;
     uint32_t used;
 } DkDepthBuf;
 
-#define DK_MAX_SURF 32
+/* 96, not 32 (DK51, 2026-12-17): each race adds render targets at new
+ * addresses and the old ones stay; with 32 the oldest -- by last draw --
+ * went first, and the neon under the car is a 64x64 target the title draws
+ * once when the race loads and only samples after that. From the second or
+ * third race it was gone, and its address read as a texture: whatever art
+ * the guest had there (blue checks, signs, road paint), a new one each race.
+ * Sampling now counts as use too (stage_image). */
+#define DK_MAX_SURF 96
 #define DK_MAX_DEPTH 16
 
 static double   s_scale = 1.0;
@@ -619,6 +688,62 @@ static DkDepthBuf *s_rt_depth;
 static DkScissor  s_sc_cur;
 
 static int s_ds_valid;
+static int s_ms_cur = -1;      /* samples of the bound multisample state, -1: unknown */
+
+/* ── Dynamic resolution and MSAA ──────────────────────────────────────
+ *
+ * Dynamic resolution (RECOMP_DK_DRS=<lowest fraction>, 0 off): the 3D
+ * scene's surfaces (drawn with a depth buffer, 512x256 and up) keep their
+ * images at the render scale, and each frame draws into a fraction k of
+ * them, k from the GPU's own time (frame timestamps): over 90% of the
+ * frame's budget (1/60 s with the vblank above 61 Hz, else 1/30) k goes
+ * down, under 70% back up, in steps of 5%, held 20 frames after each
+ * change. Nothing is made again, so a change costs nothing; the present
+ * scales the drawn part up (FSR when chosen).
+ *
+ * MSAA (RECOMP_DK_MSAA=2|4): the same surfaces draw into a multisampled
+ * image with its depth buffer, resolved into the plain one when that is
+ * read (sampled, copied, presented). */
+static int    s_msaa = -1;           /* samples: 1, 2, 4; -1 unread */
+static int    s_msaa_next = -1;       /* the menu's, applied when it closes */
+
+static void pic_init(void);
+
+static int big_scene(const DkSurf *s)
+{
+    return s->zseen && s->w >= 512 && s->h >= 256;   /* not the effect buffers (SMALL_SCALE's) */
+}
+
+/* The fraction s draws into from now on, set the first time it is drawn in a
+ * frame (sampling before that reads the last frame's dw, dh). */
+static void surf_dyn(DkSurf *s)
+{
+    double k;
+    if (s->dyn_frame == s_frame && s->dw)
+        return;
+    k = big_scene(s) ? s_drs_k : 1.0;
+    s->dw = (uint32_t)(s->pw * k + 0.5);
+    s->dh = (uint32_t)(s->ph * k + 0.5);
+    if (s->dw < 1) s->dw = 1;
+    if (s->dh < 1) s->dh = 1;
+    if (s->dw > s->pw) s->dw = s->pw;
+    if (s->dh > s->ph) s->dh = s->ph;
+    s->dyn_frame = s_frame;
+}
+
+static void ms_bind(int samples)
+{
+    DkMultisampleState ms;
+    if (samples == s_ms_cur)
+        return;
+    dkMultisampleStateDefaults(&ms);
+    if (samples > 1) {
+        ms.mode = ms.rasterizerMode = samples >= 4 ? DkMsMode_4x : DkMsMode_2x;
+        dkMultisampleStateSetLocations(&ms, NULL, 0);   /* the hardware's standard pattern */
+    }
+    dkCmdBufBindMultisampleState(s_cb, &ms);
+    s_ms_cur = samples;
+}
 
 /* A new command list: targets, scissor and fixed-function state are set
  * again before the next draw. */
@@ -628,6 +753,21 @@ static void targets_forget(void)
     s_rt_depth = NULL;
     memset(&s_sc_cur, 0, sizeof s_sc_cur);
     s_ds_valid = 0;
+    s_ms_cur = -1;
+}
+
+/* What MSAA drew into s, into s->im: before im is read. */
+static void surf_resolve(DkSurf *s)
+{
+    if (!s || !s->ms.mem || s->rgen == s->gen)
+        return;
+    dkCmdBufBarrier(s_cb, DkBarrier_Fragments, 0);
+    dkCmdBufResolveImage(s_cb, &s->ms.view, &s->im.view);
+    dkCmdBufBarrier(s_cb, DkBarrier_Full, DkInvalidateFlags_Image);
+    s->rgen = s->gen;
+    s_rt = NULL;                 /* bound again before the next draw */
+    s_rt_depth = NULL;
+    s_ms_cur = -1;
 }
 
 static uint32_t to_stored(uint32_t v, uint32_t p, uint32_t l)
@@ -671,14 +811,18 @@ static void bind_targets(DkSurf *s, DkDepthBuf *d)
         s_f->ts_h[k] = (uint16_t)s->ph;
         s_f->ts_draws[k] = 0;
     }
-    dkCmdBufBindRenderTarget(s_cb, &s->im.view, d ? &d->im.view : NULL);
+    dkCmdBufBindRenderTarget(s_cb, s->ms.mem ? &s->ms.view : &s->im.view, d ? &d->im.view : NULL);
+    ms_bind(s->ms.mem ? (int)s->ms_samples : 1);
+    if (!s->dw)
+        surf_dyn(s);
     /* A negative height (to turn clip y over) made every draw vanish on the
      * console (DK2..DK4): the viewport stays positive, and clip y is turned
-     * over in the shaders instead where needed (dk_flipy). */
-    vp.x = 0; vp.y = 0; vp.width = (float)s->pw; vp.height = (float)s->ph;
+     * over in the shaders instead where needed (dk_flipy). The viewport is
+     * the part drawn this frame (dynamic resolution). */
+    vp.x = 0; vp.y = 0; vp.width = (float)s->dw; vp.height = (float)s->dh;
     vp.near = 0.0f; vp.far = 1.0f;
     dkCmdBufSetViewports(s_cb, 0, &vp, 1);
-    sc.x = 0; sc.y = 0; sc.width = s->pw; sc.height = s->ph;
+    sc.x = 0; sc.y = 0; sc.width = s->dw; sc.height = s->dh;
     dkCmdBufSetScissors(s_cb, 0, &sc, 1);
     s_sc_cur = sc;
     s_rt = s;
@@ -691,6 +835,16 @@ static void unbind_if(const DkSurf *s, const DkDepthBuf *d)
         s_rt = NULL;
         s_rt_depth = NULL;
     }
+}
+
+static uint32_t bytes_hash(uint32_t va, uint32_t bytes);
+
+
+
+static uint32_t surf_guest_hash(const DkSurf *s)
+{
+    uint32_t bytes = s->w * s->h * 4;
+    return bytes_hash(s->va, bytes > (4u << 20) ? (4u << 20) : bytes);
 }
 
 static DkSurf *surf_find(uint32_t va)
@@ -710,6 +864,10 @@ static DkSurf *surf_get(uint32_t va, uint32_t w, uint32_t h, uint32_t aa_sx, uin
     /* Grow, never shrink, as nv2a_gl.c / nv2a_vk.c. */
     if (s && s->w >= w && s->h >= h) {
         s->used = s_frame;
+        if (s->drawn != s_frame) {
+            s->drawn = s_frame;
+            s->ghash = surf_guest_hash(s);
+        }
         return s;
     }
     if (s) {
@@ -727,12 +885,27 @@ static DkSurf *surf_get(uint32_t va, uint32_t w, uint32_t h, uint32_t aa_sx, uin
         unbind_if(s, NULL);
         if (s_last == s) s_last = NULL;
         garbage_add(s->im.mem);
+        garbage_add(s->ms.mem);
     }
     memset(s, 0, sizeof *s);
     s->va = va; s->w = w; s->h = h; s->used = s_frame;
     s->aa_sx = aa_sx; s->aa_sy = aa_sy;
     {
         double k = s_scale, m = (double)(w > h ? w : h);
+        /* RECOMP_GL_SMALL_SCALE=<k> (nv2a_gl.c's): off-screen targets
+         * narrower than 512 -- the Remix's 384x240 speed-blur buffers, drawn
+         * into ~30 times a frame, glow, shadow and reflection buffers -- at
+         * scale k. At 1.5x the two blur buffers took 9.5 ms of GPU a frame
+         * in a race (DK25 log, 2026-12-11), for a picture blurred anyway. */
+        static double small = -1.0;
+        if (small < 0.0) {
+            const char *e = getenv("RECOMP_GL_SMALL_SCALE");
+            small = e && atof(e) > 0.0 ? atof(e) : 0.0;
+            if (small > 0.0)
+                LOGE("targets narrower than 512 at %gx (RECOMP_GL_SMALL_SCALE)\n", small);
+        }
+        if (small > 0.0 && w < 512 && small < k)
+            k = small;
         if (m * k > (double)s_max_size)
             k = (double)s_max_size / m;
         s->pw = (uint32_t)(w * k + 0.5); s->ph = (uint32_t)(h * k + 0.5);
@@ -745,6 +918,8 @@ static DkSurf *surf_get(uint32_t va, uint32_t w, uint32_t h, uint32_t aa_sx, uin
         memset(s, 0, sizeof *s);
         return NULL;
     }
+    s->drawn = s_frame;
+    s->ghash = surf_guest_hash(s);
     ev_add("surface %08X %ux%u (aa %ux%u) stored %ux%u", va, w, h, aa_sx, aa_sy, s->pw, s->ph);
     bind_targets(s, NULL);
     dkCmdBufClearColorFloat(s_cb, 0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 1.0f);
@@ -753,14 +928,15 @@ static DkSurf *surf_get(uint32_t va, uint32_t w, uint32_t h, uint32_t aa_sx, uin
     return s;
 }
 
-static DkDepthBuf *depth_get(uint32_t va, uint32_t pw, uint32_t ph, int *fresh)
+static DkDepthBuf *depth_get(uint32_t va, uint32_t pw, uint32_t ph, uint32_t ms, int *fresh)
 {
     DkDepthBuf *d, *victim = NULL;
     int i;
 
     *fresh = 0;
     for (i = 0; i < DK_MAX_DEPTH; i++) {
-        if (s_depth[i].im.mem && s_depth[i].va == va && s_depth[i].pw == pw && s_depth[i].ph == ph) {
+        if (s_depth[i].im.mem && s_depth[i].va == va && s_depth[i].pw == pw && s_depth[i].ph == ph
+            && s_depth[i].ms == ms) {
             s_depth[i].used = s_frame;
             return &s_depth[i];
         }
@@ -773,7 +949,8 @@ static DkDepthBuf *depth_get(uint32_t va, uint32_t pw, uint32_t ph, int *fresh)
         garbage_add(d->im.mem);
     }
     memset(d, 0, sizeof *d);
-    d->va = va; d->pw = pw; d->ph = ph; d->used = s_frame;
+    d->va = va; d->pw = pw; d->ph = ph; d->ms = ms; d->used = s_frame;
+    s_img_ms = ms >= 4 ? DkMsMode_4x : ms == 2 ? DkMsMode_2x : DkMsMode_1x;
     if (!img_make(&d->im, pw, ph, 1, DkImageFormat_Z24S8, DkImageFlags_UsageRender | dk_zcomp(), 0)) {
         LOGE("depth 0x%08X %ux%u: image creation failed\n", va, pw, ph);
         memset(d, 0, sizeof *d);
@@ -808,9 +985,38 @@ static DkSurf *target(const Nv2aSurface *sf, uint32_t zeta_va, DkDepthBuf **dout
             s->vw = cw;
         s->vw_frame = s_frame;
     }
+    if (zeta_va && !s->zseen) {
+        /* A 3D scene: from now on dynamic resolution and MSAA apply to it. */
+        s->zseen = 1;
+        s->dyn_frame = 0;
+        unbind_if(s, NULL);
+    }
+    if (s->zseen && big_scene(s)) {
+        pic_init();
+        if (s_msaa > 1 && !s->ms.mem) {
+            s_img_ms = s_msaa >= 4 ? DkMsMode_4x : DkMsMode_2x;
+            if (img_make(&s->ms, s->pw, s->ph, 1, DkImageFormat_BGRA8_Unorm,
+                         DkImageFlags_UsageRender | DkImageFlags_HwCompression, 0)) {
+                s->ms_samples = (uint32_t)s_msaa;
+                s->rgen = s->gen;
+                unbind_if(s, NULL);
+                bind_targets(s, NULL);
+                dkCmdBufClearColorFloat(s_cb, 0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 1.0f);
+                ev_add("surface %08X: MSAA %ux", s->va, s->ms_samples);
+            } else {
+                memset(&s->ms, 0, sizeof s->ms);
+            }
+        }
+    }
+    if (s->dyn_frame != s_frame) {
+        uint32_t ow = s->dw, oh = s->dh;
+        surf_dyn(s);
+        if (s->dw != ow || s->dh != oh)
+            unbind_if(s, NULL);      /* the viewport changes */
+    }
     if (zeta_va) {
         int fresh;
-        DkDepthBuf *d = depth_get(zeta_va, s->pw, s->ph, &fresh);
+        DkDepthBuf *d = depth_get(zeta_va, s->pw, s->ph, s->ms.mem ? s->ms_samples : 1, &fresh);
         *dout = d;
         if (d && fresh) {
             bind_targets(s, d);
@@ -852,9 +1058,16 @@ static void pic_init(void)
     e = getenv("RECOMP_GL_UI_SCALE");
     s_pic.ui = e ? atoi(e) : 2;
     s_pic.ui = s_pic.ui < 1 ? 1 : s_pic.ui > 3 ? 3 : s_pic.ui;
-    LOGE("picture: %s, FXAA %s, sharpening %.1f, anisotropic %dx, UI art %dx\n",
+    e = getenv("RECOMP_DK_MSAA");
+    s_msaa = e ? atoi(e) : 1;
+    s_msaa = s_msaa >= 4 ? 4 : s_msaa >= 2 ? 2 : 1;
+    e = getenv("RECOMP_DK_DRS");
+    s_drs_min = e ? atof(e) : 0.0;
+    s_drs_min = s_drs_min <= 0.0 || s_drs_min >= 1.0 ? 0.0 : s_drs_min < 0.4 ? 0.4 : s_drs_min;
+    LOGE("picture: %s, FXAA %s, sharpening %.1f, anisotropic %dx, UI art %dx, MSAA %dx, "
+         "dynamic resolution %s%.0f%%\n",
          s_pic.fsr ? "FSR 1.0" : "bilinear", s_pic.fxaa ? "on" : "off", s_pic.sharp,
-         s_pic.aniso, s_pic.ui);
+         s_pic.aniso, s_pic.ui, s_msaa, s_drs_min > 0.0 ? "down to " : "off ", s_drs_min * 100.0);
 }
 
 static int pic_aniso(void)
@@ -963,6 +1176,13 @@ typedef struct {
     uint32_t used, checked;
     uint32_t up;                /* stored this many times larger (pic_ui_up) */
     uint32_t levels;            /* mip levels uploaded (1: the top one only) */
+    uint32_t rewrites;          /* content changes at this address (tex_get) */
+    uint32_t changed_at;        /* the frame of the last one */
+    uint32_t hash_full;         /* hash is bytes_hash_full's, not the sampled one */
+    /* tex_scrub: every byte hashed as uploaded (palette too), the bytes and
+     * palette it covers, and stale: changed since, upload again. */
+    uint32_t scrub, chain, pal_va, stale;
+    uint32_t pal_hash;          /* P8: the palette's bytes as uploaded */
     /* The HD pack (hd_pack.c): each content looked up once (hd_checked =
      * the hash looked up), a replacement asked for (hd_pending, hd_key) and,
      * once the worker has it, its own image, drawn while the content is the
@@ -1049,6 +1269,7 @@ static uint32_t bytes_hash_full(uint32_t va, uint32_t bytes)
     uint64_t h0 = 1469598103934665603ull ^ bytes, h1 = 0x9E3779B97F4A7C15ull;
     uint32_t i;
 
+    s_st.hashed += bytes;
     for (i = 0; i + 16 <= bytes; i += 16) {
         uint64_t a, b;
         memcpy(&a, mem + i, 8);
@@ -1062,12 +1283,25 @@ static uint32_t bytes_hash_full(uint32_t va, uint32_t bytes)
     return (uint32_t)(h0 ^ (h0 >> 32));
 }
 
+/* An image's bytes in guest memory. 8- and 16-bit formats were counted at 4
+ * bytes a texel until DK41 (2026-12-13): the change checks of a 256x256 P8
+ * image hashed 192 KB of whatever follows it, saw it "rewritten" every
+ * frame (11 000 times in a session) and uploaded it again -- most of the
+ * race's ~2 uploads a frame. */
 static uint32_t tex_bytes(uint32_t color, uint32_t w, uint32_t h, uint32_t pitch)
 {
     if (color == 0x0C) return ((w + 3) / 4) * ((h + 3) / 4) * 8;
     if (color == 0x0E || color == 0x0F) return ((w + 3) / 4) * ((h + 3) / 4) * 16;
     if (pitch) return pitch * h;
-    return w * h * 4;
+    switch (color) {
+    case 0x00: case 0x01: case 0x0B: case 0x19:
+        return w * h;
+    case 0x02: case 0x03: case 0x04: case 0x05:
+    case 0x1A: case 0x27: case 0x28: case 0x29:
+        return w * h * 2;
+    default:
+        return w * h * 4;
+    }
 }
 
 /* Bytes per texel of the swizzled formats whose mip chain is uploaded
@@ -1303,14 +1537,14 @@ static void tex_fill_level(DkTex *t, uint32_t va, uint32_t layer, uint32_t level
 static void tex_fill(DkTex *t, uint32_t va, uint32_t layer)
 {
     uint32_t l, w = t->w, h = t->h, n = t->levels > 1 ? t->levels : 1;
-    dkCmdBufBarrier(s_cb, DkBarrier_Fragments, 0);
+    dkCmdBufBarrier(s_cb, DkBarrier_Full, 0);
     for (l = 0; l < n; l++) {
         tex_fill_level(t, va, layer, l, w, h);
         va += tex_level_bytes(t->color, w, h);
         w = w > 1 ? w / 2 : 1;
         h = h > 1 ? h / 2 : 1;
     }
-    dkCmdBufBarrier(s_cb, DkBarrier_Fragments, DkInvalidateFlags_Image);
+    dkCmdBufBarrier(s_cb, DkBarrier_Full, DkInvalidateFlags_Image);
 }
 
 /* ── The HD pack ──────────────────────────────────────────────────────
@@ -1387,7 +1621,10 @@ static void tex_hd(DkTex *t)
 /* What a draw samples: the replacement while it stands for this content. */
 static const DkImageView *tex_done(DkTex *t)
 {
-    if (!t->pitch && !t->face && (!t->hd_seen || t->hd_checked != t->hash) && hd_pack_init())
+    /* Not for an image rewritten while shown: a replacement would lag it, and
+     * looking each content up hashes every byte. */
+    if (!t->pitch && !t->face && t->rewrites <= 4 && (!t->hd_seen || t->hd_checked != t->hash)
+        && hd_pack_init())
         tex_hd(t);
     return t->hd.mem && t->hd_hash == t->hash ? &t->hd.view : &t->im.view;
 }
@@ -1447,6 +1684,50 @@ static void hd_drain(void)
     }
 }
 
+/* The fast checks look at 256 words of an image, every fourth frame: an
+ * image first seen while the title was still writing it, whose sampled
+ * words were already final, stays half old for good -- the neon under the
+ * car (white bars, a grid of dots) and the HUD gone after a race until
+ * the car moved (DK37-39, 2026-12-13). In the background, a few cached
+ * images a frame are hashed in full against their upload and made again
+ * when they differ: any image is checked every second or two. */
+static uint32_t s_scrub_at;
+static void tex_scrub(void)
+{
+    uint32_t budget = 192u << 10, n;
+    for (n = 0; n < DK_MAX_TEX && budget; n++) {
+        DkTex *t = &s_tex[s_scrub_at];
+        uint32_t h;
+        s_scrub_at = (s_scrub_at + 1) % DK_MAX_TEX;
+        if (!t->im.mem || t->stale || !t->chain || t->chain > (4u << 20)
+            || s_frame - t->changed_at < 60)            /* hot: checked in full already */
+            continue;
+        budget = t->chain >= budget ? 0 : budget - t->chain;
+        h = bytes_hash_full(t->va, t->chain)
+          ^ (t->color == 0x0B ? bytes_hash(t->pal_va, 1024) * 31u : 0u);
+        if (h == t->scrub)
+            continue;
+        t->stale = 1;
+        s_st.scrub_stale++;
+        {
+            static int told;
+            if (told++ < 40)
+                LOGE("[texcheck] stale %08X format %02X %ux%u pitch %u: changed after its upload (%u frames ago), uploading again\n",
+                     t->va, t->color, t->w, t->h, t->pitch, s_frame - t->changed_at);
+        }
+    }
+}
+
+/* RECOMP_DK_TEXFAST (in-game menu, live): 1, the default, the fast change
+ * checks below (sampled, every fourth frame); 0 every image hashed in full
+ * -- at every use up to 64 KB, once a frame above. DK45 made full the
+ * default for the neon under the car: ~22 MB hashed a frame, 8-9 ms, and
+ * the neon unchanged -- it was the fixed-function texgen and lighting
+ * (gl_vsh.c, DK46), not a stale texture. RECOMP_DK_TEXCHECK, the key
+ * before, is no longer read. */
+static int s_texcheck = -1;
+void nv2a_dk_set_texcheck(int fast) { s_texcheck = fast != 0; }
+
 /* face: bytes per cube face (cube_face_bytes), 0 for a 2D texture. */
 static const DkImageView *tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h,
                                   uint32_t pitch, uint32_t face)
@@ -1454,7 +1735,9 @@ static const DkImageView *tex_get(uint32_t va, uint32_t color, uint32_t w, uint3
     DkTex *t = NULL, *victim = NULL;
     uint32_t i, hash;
     DkImageFormat fmt = DkImageFormat_BGRA8_Unorm;
-    uint32_t layers = face ? 6 : 1, f, size, up, levels = 1, chain;
+    uint32_t layers = face ? 6 : 1, f, size, up, levels = 1, chain, rewrites;
+    int hot, full, would_skip;
+    uint32_t pal_hash = 0;
     const DkImageView *dummy = face ? &s_dummy_cube.view : &s_dummy.view;
 
     if (!face && !pitch && tex_size_from_format(color))
@@ -1469,32 +1752,130 @@ static const DkImageView *tex_get(uint32_t va, uint32_t color, uint32_t w, uint3
         }
     }
 
+    /* P8: one cached image per palette. The title draws the same indices
+     * with more than one palette (the neon under the car), and an image
+     * kept by address alone showed the last palette uploaded for up to four
+     * frames -- right only while something else kept re-uploading it (DK41,
+     * 2026-12-13). The palette is 1 KB: hashed at every use. */
+    if (color == 0x0B)
+        pal_hash = bytes_hash(s_palette_va, 1024);
     for (i = s_tex_head[tex_bucket(va, color, w, h)]; i; i = s_tex_next[i - 1]) {
         DkTex *c = &s_tex[i - 1];
         if (c->im.mem && c->va == va && c->color == color && c->w == w && c->h == h
-            && c->face == face) {
+            && c->face == face
+            && (color != 0x0B || (c->pal_va == s_palette_va && c->pal_hash == pal_hash))) {
             t = c;
             break;
         }
     }
-    if (t && t->checked == s_frame) {
+    /* A texture the title has just rewritten (hot: changed within the last
+     * second) is checked at every use and in full, as nv2a_gl.c does: the
+     * sampled hash looks at 256 words, so an image caught half written (a
+     * menu title streamed in over a few frames, text drawn into a swizzled
+     * texture between draws) matched its final samples and stayed half old
+     * -- the map screen's title letters filled with pieces of other art
+     * (DK31, 2026-12-11). Only while hot: the city streams new art into the
+     * slots of old art all the time, and keeping every slot that ever
+     * changed on full checks took "textures" to ~10 ms a frame (DK32).
+     *
+     * The rest are sampled, and only every fourth frame: the 256 words are a
+     * cache miss each, over the few hundred textures of a race frame most of
+     * the renderer's ~5 ms of "textures" (DK31). A change is then seen a few
+     * frames late, and the texture is hot from then on. */
+    hot = t && t->rewrites && s_frame - t->changed_at < 60;
+    /* Hot and larger than 64 KB: once a frame, not at every use. Text drawn
+     * between draws lives in small images; a few big ones the title
+     * rewrites every frame (~5 a frame, ~170 KB each, in parts of a race)
+     * hashed in full at each of their draws cost 5-10 ms a frame (DK33). */
+    if (s_texcheck < 0) {
+        const char *e = getenv("RECOMP_DK_TEXFAST");
+        s_texcheck = !(e && e[0] == '0');
+    }
+    if (!s_texcheck && t && !t->stale && t->hash_full && t->checked == s_frame
+        && chain > 65536 && !face) {
+        t->used = s_frame;                   /* big: hashed in full once a frame */
+        return tex_done(t);
+    }
+    would_skip = t && !t->stale && s_frame - t->checked < (!hot ? 4u : chain > 65536 ? 1u : 0u);
+    if (s_texcheck && would_skip) {
         t->used = s_frame;
         return tex_done(t);
     }
-    if (!face && !tex_size_from_format(color))
-        hash = bytes_hash_full(va, chain);
-    else
-        hash = bytes_hash(va, face ? face * 6 : chain);
+    /* Small images (up to 32 KB: the neon's glow, decals, menu art) are
+     * hashed in full: the title rewrites some of them in place when a race
+     * or a car loads -- the neon's colour -- and the 256 sampled words missed
+     * the change, so the old image stayed on the GPU until something made
+     * the texture again (DK54: the neon was right only after a menu option
+     * re-created every texture, 2026-12-17). */
+    full = !s_texcheck || (!face && !tex_size_from_format(color)) || hot || chain <= 32768;
+    hash = full ? bytes_hash_full(va, face ? face * 6 : chain) : bytes_hash(va, face ? face * 6 : chain);
     if (color == 0x0B)
         hash ^= bytes_hash(s_palette_va, 1024) * 31u;
-    if (t && t->hash == hash) {
+    if (!s_texcheck && t && !t->stale && !t->hash_full)
+        t->stale = 1;                        /* kept by a sampled hash: made again */
+    if (s_texcheck && t && !t->stale && t->hash_full != (uint32_t)full) {
+        /* Cooled down: the full hash it has was checked a moment ago, so the
+         * sampled one starts from here. */
+        t->hash = hash;
+        t->hash_full = full;
         t->used = t->checked = s_frame;
         return tex_done(t);
     }
-    if (color == 0x0C) fmt = DkImageFormat_RGBA_BC1;
-    if (color == 0x0E) fmt = DkImageFormat_RGBA_BC2;
-    if (color == 0x0F) fmt = DkImageFormat_RGBA_BC3;
-    up = pic_ui_up(color, w, h, pitch, face, fmt);
+    if (t && !t->stale && t->hash == hash) {
+        t->used = t->checked = s_frame;
+        return tex_done(t);
+    }
+    if (would_skip) {
+        /* RECOMP_DK_TEXCHECK=0: a change the fast checks would have missed
+         * (DK39: the neon under the car is right only with full checks). */
+        static uint32_t told_va[64];
+        static int ntold;
+        int k, seen = 0;
+        for (k = 0; k < ntold; k++)
+            seen |= told_va[k] == va;
+        if (!seen && ntold < 64) {
+            told_va[ntold++] = va;
+            LOGE("[texcheck] fast checks miss %08X format %02X %ux%u pitch %u levels %u: %s, checked %u frames ago, rewrites %u, palette %08X, %u bytes\n",
+                 va, color, w, h, pitch, levels, hot ? "hot" : "cold", s_frame - t->checked, t->rewrites,
+                 color == 0x0B ? s_palette_va : 0, chain);
+        }
+    }
+    rewrites = t ? t->rewrites + 1 : 0;      /* same image, new content */
+    if (rewrites == 60) {
+        /* Rewritten over and over: which images, for the perf work (DK35:
+         * ~3 re-uploads a frame, 4-7 ms of "textures"). */
+        static int told;
+        DkSurf *near = NULL;
+        for (i = 0; i < DK_MAX_SURF; i++)
+            if (s_surf[i].im.mem && va >= s_surf[i].va
+                && va < s_surf[i].va + s_surf[i].h * s_surf[i].w * 4)
+                near = &s_surf[i];
+        if (told++ < 24)
+            LOGE("[perf] texture %08X format %02X %ux%u pitch %u face %u levels %u: rewritten 60 times%s\n",
+                 va, color, w, h, pitch, face, levels, near ? " (inside a render target)" : "");
+    }
+    if (rewrites && !full) {                 /* hot from now on: checked in full */
+        hash = bytes_hash_full(va, face ? face * 6 : chain);
+        if (color == 0x0B)
+            hash ^= bytes_hash(s_palette_va, 1024) * 31u;
+        full = 1;
+    }
+    /* DXT images under 64 texels a side go decoded, BGRA8 (2026-12-17):
+     * the GPU's copy of such a BCn image came back wrong from its second
+     * 64-byte block column on, again after every upload ([texverify],
+     * RECOMP_DK_TEXVERIFY=1): every 64x32 and 32x32 image with a mip chain,
+     * and a 256x32 one without. 64x64 and up came back right. That was the
+     * neon under the car (its glow in a wrong colour, in dots or bars), the
+     * tyre marks (yellow, blue or red stripes) and the garage's HUD, deko3d
+     * only, changing with whatever art the broken part showed. */
+    if (!(w < 64 || h < 64)) {
+        if (color == 0x0C) fmt = DkImageFormat_RGBA_BC1;
+        if (color == 0x0E) fmt = DkImageFormat_RGBA_BC2;
+        if (color == 0x0F) fmt = DkImageFormat_RGBA_BC3;
+    }
+    /* Rewritten in place more than a few times: text or a gauge drawn into
+     * the image while it is shown. The 2x copy would lag it: kept as drawn. */
+    up = rewrites > 4 ? 1 : pic_ui_up(color, w, h, pitch, face, fmt);
     if (t && (t->fmt != fmt || t->pitch != pitch || t->up != up || t->levels != levels)) {
         tex_free(t);
         t = NULL;
@@ -1539,6 +1920,15 @@ static const DkImageView *tex_get(uint32_t va, uint32_t color, uint32_t w, uint3
                  face ? " cube" : "");
     }
     t->hash = hash;
+    t->hash_full = full;
+    t->stale = 0;
+    t->chain = face ? face * 6 : chain;
+    t->pal_va = color == 0x0B ? s_palette_va : 0;
+    t->pal_hash = pal_hash;
+    t->scrub = full ? hash : bytes_hash_full(va, t->chain)
+             ^ (color == 0x0B ? bytes_hash(s_palette_va, 1024) * 31u : 0u);
+    t->rewrites = rewrites;
+    t->changed_at = s_frame;
     t->used = t->checked = s_frame;
     for (f = 0; f < layers; f++)
         tex_fill(t, va + f * face, f);
@@ -1604,13 +1994,14 @@ static const DkImageView *cube_from_surfaces(uint32_t va, uint32_t w, uint32_t h
         DkImageView v;
         if (!sf || (c->src[f] == sf && c->gen[f] == sf->gen))
             continue;
+        surf_resolve(sf);
         if (!copied) {
             dkCmdBufBarrier(s_cb, DkBarrier_Fragments, 0);
             copied = 1;
         }
         src.x = 0; src.y = 0; src.z = 0;
-        src.width = to_stored(w, sf->pw, sf->w);
-        src.height = to_stored(h, sf->ph, sf->h);
+        src.width = to_stored(w, sf->dw ? sf->dw : sf->pw, sf->w);
+        src.height = to_stored(h, sf->dh ? sf->dh : sf->ph, sf->h);
         src.depth = 1;
         /* Never past the surface: a blit reading outside its image faults. */
         if (src.width > sf->pw || src.height > sf->ph) {
@@ -1665,7 +2056,7 @@ static uint32_t sampler_get(uint32_t key)
     smp.minFilter = (key & 0x20000) ? DkFilter_Nearest : DkFilter_Linear;
     smp.mipFilter = (key & 0x80000) ? DkMipFilter_Linear
                   : (key & 0x40000) ? DkMipFilter_Nearest : DkMipFilter_None;
-    if (smp.minFilter == DkFilter_Linear && pic_aniso() > 1)
+    if (smp.minFilter == DkFilter_Linear && pic_aniso() > 1 && !(key & 0x100000))
         smp.maxAnisotropy = (float)pic_aniso();
     dkSamplerDescriptorInitialize((DkSamplerDescriptor *)(s_samp_cpu + (size_t)s_nsamp * DK_DESC_SIZE), &smp);
     s_samp_key[s_nsamp] = key;
@@ -1728,6 +2119,7 @@ static void rt_scale(uint32_t w, uint32_t h, uint32_t sw, uint32_t sh,
  * 2 medium, 3 high, 4 as the game draws it. mc3port's motion_blur and
  * light_streaks settings find the same draws (src/pc/renderer_game.cpp). */
 static int s_blur_lvl = -1;
+
 static uint32_t s_blur_seen;             /* the kinds logged once */
 
 /* This draw's dimming of colour and alpha, 0 for most draws. */
@@ -1799,6 +2191,27 @@ static void stage_image(const uint32_t *regs, int i, float scale[2], const DkIma
     s_palette_reg = regs[base + 8];
     s_palette_va = s_batch->pal_va[i];
     rt = cube ? NULL : surf_find(va);
+    if (rt && s_frame - rt->drawn > 120 && s_frame - rt->checked_at >= 30) {
+        /* Not drawn into for two seconds: has the title put something else
+         * in its memory (a texture loaded where an old race's target was)?
+         * The guest's bytes under a target only change when the CPU writes
+         * them, so a change means the target is gone. */
+        rt->checked_at = s_frame;
+        if (surf_guest_hash(rt) != rt->ghash) {
+            static int told;
+            if (told++ < 20)
+                LOGE("[surf] %08X %ux%u: its memory was rewritten %u frames after the last draw: read as a texture now\n",
+                     rt->va, rt->w, rt->h, s_frame - rt->drawn);
+            unbind_if(rt, NULL);
+            if (s_last == rt) s_last = NULL;
+            garbage_add(rt->im.mem);
+            garbage_add(rt->ms.mem);
+            memset(rt, 0, sizeof *rt);
+            rt = NULL;
+        }
+    }
+    if (rt)
+        rt->used = s_frame;                 /* sampled: still in use (DK51) */
     if (cube) {
         if (format & 4) {               /* CUBEMAP_ENABLE; mip levels in [19:16] */
             uint32_t face = cube_face_bytes(color, w, h, (format >> 16) & 0xF), f;
@@ -1810,8 +2223,11 @@ static void stage_image(const uint32_t *regs, int i, float scale[2], const DkIma
                         : tex_get(va, color, w, h, 0, face);
         }
     } else if (rt) {
+        surf_resolve(rt);
         *view = &rt->im.view;
         rt_scale(w, h, rt->w, rt->h, rt->aa_sx, rt->aa_sy, scale);
+        if (rt->dw && rt->dw < rt->pw) scale[0] *= (float)rt->dw / (float)rt->pw;   /* dynamic resolution */
+        if (rt->dh && rt->dh < rt->ph) scale[1] *= (float)rt->dh / (float)rt->ph;
     } else {
         s_tex_levels = (format >> 16) & 0xF;     /* for pic_ui_up */
         *view = tex_get(va, color, w, h, pitch, 0);
@@ -1828,6 +2244,8 @@ static void stage_image(const uint32_t *regs, int i, float scale[2], const DkIma
         if (m == 3 || m == 4) *skey |= 0x40000;
         if (m == 5 || m == 6) *skey |= 0x80000;
     }
+    if (rt)
+        *skey |= 0x100000;   /* render targets: screen-space reads, no anisotropy (one level) */
 }
 
 /* ── Shader pack ──────────────────────────────────────────────────── */
@@ -2328,14 +2746,14 @@ static void surface_scissor(const uint32_t *r, const DkSurf *s)
     uint32_t x0 = (r[0x200 / 4] & 0xFFFF) * s->aa_sx, x1 = x0 + (r[0x200 / 4] >> 16) * s->aa_sx;
     uint32_t y0 = (r[0x204 / 4] & 0xFFFF) * s->aa_sy, y1 = y0 + (r[0x204 / 4] >> 16) * s->aa_sy;
     DkScissor sc;
-    sc.x = 0; sc.y = 0; sc.width = s->pw; sc.height = s->ph;
+    sc.x = 0; sc.y = 0; sc.width = s->dw; sc.height = s->dh;
     if (x1 > s->w) x1 = s->w;
     if (y1 > s->h) y1 = s->h;
     if (x1 > x0 && y1 > y0) {
-        sc.x = to_stored(x0, s->pw, s->w);
-        sc.y = to_stored(y0, s->ph, s->h);
-        sc.width = to_stored(x1, s->pw, s->w) - sc.x;
-        sc.height = to_stored(y1, s->ph, s->h) - sc.y;
+        sc.x = to_stored(x0, s->dw, s->w);
+        sc.y = to_stored(y0, s->dh, s->h);
+        sc.width = to_stored(x1, s->dw, s->w) - sc.x;
+        sc.height = to_stored(y1, s->dh, s->h) - sc.y;
     }
     set_scissor(&sc);
 }
@@ -2580,6 +2998,79 @@ typedef struct {
 
 #define DK_CONST_SIZE (192 * 16)
 
+/* gl_vsh.c's VsF (std140): what the NV2A's transform unit does to a
+ * fixed-function vertex besides the position. */
+typedef struct {
+    int32_t on[4];               /* lighting, light mask, colour material */
+    int32_t tg[4][4];            /* texgen S T R Q per stage, gl_vsh.c's codes */
+    float   tgp[16][4];          /* texgen planes */
+    float   tm[16][4];           /* texture matrix rows, identity where off */
+    float   amb[4];              /* scene ambient, material alpha */
+    float   la[8][4], ld[8][4], lp[8][4], lt[8][4], lv[8][4], ls[8][4];
+} FfpBlock;
+
+static float regf(const uint32_t *r, uint32_t method)
+{
+    float f;
+    memcpy(&f, &r[method / 4], 4);
+    return f;
+}
+
+static int texgen_code(uint32_t m)
+{
+    switch (m) {
+    case 0x2400: return 1;       /* EYE_LINEAR */
+    case 0x2401: return 2;       /* OBJECT_LINEAR */
+    case 0x2402: return 3;       /* SPHERE_MAP */
+    case 0x8512: return 4;       /* REFLECTION_MAP */
+    case 0x8511: return 5;       /* NORMAL_MAP */
+    default:     return 0;
+    }
+}
+
+static void ffp_block(const uint32_t *r, FfpBlock *f)
+{
+    uint32_t st, k, i, mask;
+
+    memset(f, 0, sizeof *f);
+    for (st = 0; st < 4; st++) {
+        int tmon = r[(0x420 + st * 4) / 4] != 0;
+        for (k = 0; k < 4; k++) {
+            f->tg[st][k] = texgen_code(r[(0x3C0 + st * 16 + k * 4) / 4]);
+            for (i = 0; i < 4; i++)
+                f->tgp[st * 4 + k][i] = regf(r, 0x840 + st * 64 + k * 16 + i * 4);
+        }
+        for (k = 0; k < 16; k++)
+            f->tm[st * 4 + k / 4][k % 4] = tmon ? regf(r, 0x6C0 + st * 64 + k * 4)
+                                                : (k / 4 == k % 4 ? 1.0f : 0.0f);
+    }
+    f->amb[0] = regf(r, 0xA10);
+    f->amb[1] = regf(r, 0xA14);
+    f->amb[2] = regf(r, 0xA18);
+    f->amb[3] = regf(r, 0x3B4);
+    if (!r[0x314 / 4])
+        return;                  /* lighting off: the lights stay zero */
+    mask = r[0x3BC / 4];
+    f->on[0] = 1;
+    f->on[1] = (int32_t)(mask & 0xFFFF);
+    f->on[2] = (int32_t)r[0x298 / 4];
+    for (i = 0; i < 8; i++) {
+        uint32_t b = 0x1000 + i * 0x80;
+        if (!((mask >> (2 * i)) & 3))
+            continue;
+        for (k = 0; k < 3; k++) {
+            f->la[i][k] = regf(r, b + 0x00 + k * 4);
+            f->ld[i][k] = regf(r, b + 0x0C + k * 4);
+            f->lp[i][k] = regf(r, b + 0x5C + k * 4);
+            f->lt[i][k] = regf(r, b + 0x68 + k * 4);
+            f->lv[i][k] = regf(r, b + 0x34 + k * 4);
+            f->ls[i][k] = regf(r, b + 0x4C + k * 4);
+        }
+        f->lp[i][3] = regf(r, b + 0x24);
+        f->ls[i][3] = regf(r, b + 0x58);
+    }
+}
+
 /* NV097 primitive (1 points .. 10 polygon): deko3d has them all. */
 static int dk_prim(uint32_t p, DkPrimitive *out)
 {
@@ -2754,6 +3245,7 @@ static int ready(void)
         s_scale = k < 0.5 ? 0.5 : k > 4.0 ? 4.0 : k;
     }
     nv2a_shader_vk = 1;                     /* the generators' Vulkan dialect */
+    nv2a_shader_ffp_ext = 1;                /* texgen, texture matrices, lighting (gl_vsh.c) */
 
     dkDeviceMakerDefaults(&dm);
     dm.cbDebug = dk_debug;
@@ -2863,7 +3355,24 @@ static int ready(void)
  * sampled images (a surface sampled is marked "rt"), with their count. To
  * see where a picture comes from without a capture tool. */
 static int      s_flog = -1;          /* the frame to log, 0: off */
-static char     s_flog_sig[256];
+static char     s_flog_sig[1536];
+/* Capture from the menu (nv2a_dk_capture): two frames logged in detail --
+ * every texture stage's registers, the shader stages and the blend -- and
+ * the shown surface and the surfaces sampled dumped as BMPs. */
+static uint32_t s_cap_at;             /* first captured frame, 0: none */
+
+static int cap_on(void)
+{
+    return s_cap_at && s_frame >= s_cap_at && s_frame <= s_cap_at + 1;
+}
+
+int nv2a_dk_capturing(void) { return cap_on(); }
+
+void nv2a_dk_capture(uint32_t delay)
+{
+    s_cap_at = s_frame + (delay ? delay : 1);
+    fprintf(stderr, "  [DKF] capture armed: frames %u-%u\n", s_cap_at, s_cap_at + 1);
+}
 static uint32_t s_flog_n;
 
 static int flog_on(void)
@@ -2873,7 +3382,8 @@ static int flog_on(void)
         s_flog = e ? atoi(e) : 0;
     }
     /* every <n> frames, two frames each time */
-    return s_flog > 0 && s_frame >= (uint32_t)s_flog && s_frame % (uint32_t)s_flog <= 1;
+    return cap_on()
+        || (s_flog > 0 && s_frame >= (uint32_t)s_flog && s_frame % (uint32_t)s_flog <= 1);
 }
 
 static void flog_flush(void)
@@ -2887,7 +3397,7 @@ static void flog_flush(void)
 /* Pictures of a logged frame (RECOMP_DK_DUMP=1 beside the frame log): the
  * surface shown and the surfaces it sampled, as BMPs on the SD card, for
  * the first DUMP_EVENTS logged frames. */
-#define DUMP_MAX 4
+#define DUMP_MAX 6
 #define DUMP_EVENTS 12
 #define DUMP_BYTES (24u << 20)
 static int        s_dump_on = -1;
@@ -2903,7 +3413,7 @@ static void dump_want(uint32_t va)
         const char *e = getenv("RECOMP_DK_DUMP");
         s_dump_on = e && e[0] == '1';
     }
-    if (!s_dump_on || s_dump_events >= DUMP_EVENTS || !va)
+    if ((!s_dump_on && !cap_on()) || s_dump_events >= DUMP_EVENTS || !va)
         return;
     for (i = 0; i < s_ndump; i++)
         if (s_dump_va[i] == va)
@@ -2939,6 +3449,8 @@ static void dump_record(void)
         DkCopyBuf cb;
         if (!sf)
             continue;
+        surf_resolve(sf);
+        dkCmdBufBarrier(s_cb, DkBarrier_Fragments, 0);
         bytes = sf->pw * sf->ph * 4;
         if (off + bytes > DUMP_BYTES)
             break;
@@ -3005,11 +3517,78 @@ static void dump_write(uint32_t frame)
     s_dump_events++;
 }
 
+/* DK49 (2026-12-17): during a frame capture, every texture a draw samples is
+ * written as a BMP from the guest's bytes (once per content: cap_<va>_<hash>
+ * .bmp) and checked against the image the cache holds: "cache ok", "cache
+ * STALE" (the guest's bytes changed after the upload and the cache still
+ * draws the old ones) or "not cached". The skid marks under the car come out
+ * as yellow dashes (red/orange stripes before): which image they get. */
+static void cap_tex(int stage, uint32_t va, const uint32_t *r, uint32_t base, char *sig, int *n, size_t cap)
+{
+    static uint32_t done[512];
+    static int ndone;
+    uint32_t fmt = r[base + 1], color = (fmt >> 8) & 0xFF;
+    uint32_t w = 1u << ((fmt >> 20) & 0xF), h = 1u << ((fmt >> 24) & 0xF), bytes, hh, i;
+    const char *st = "not cached";
+    DkTex *t = NULL;
+
+    if (!va || color == 0x0B || (r[base + 7] && !tex_size_from_format(color)))
+        return;
+    bytes = tex_bytes(color, w, h, 0);
+    if (!bytes || bytes > (1u << 20))
+        return;
+    for (i = 0; i < DK_MAX_TEX; i++)
+        if (s_tex[i].im.mem && s_tex[i].va == va && s_tex[i].color == color
+            && s_tex[i].w == w && s_tex[i].h == h) {
+            t = &s_tex[i];
+            break;
+        }
+    hh = bytes_hash_full(va, bytes);
+    if (t)
+        st = t->stale ? "cache marked stale"
+           : bytes_hash_full(va, t->chain) == t->scrub ? "cache ok" : "cache STALE";
+    *n += snprintf(sig + *n, cap - (size_t)*n, " {t%d %ux%u %02X content %08X %s%s}", stage, w, h,
+                   color, hh, st, t && t->hd.mem ? " +hd" : "");
+    for (i = 0; i < (uint32_t)ndone; i++)
+        if (done[i] == hh)
+            return;
+    if (ndone >= 512 || w * h > 256 * 256)
+        return;
+    done[ndone++] = hh;
+    {
+        static uint32_t px[256 * 256];
+        Nv2aTexture nt;
+        char path[160];
+        FILE *f;
+        memset(&nt, 0, sizeof nt);
+        nt.offset = va; nt.width = w; nt.height = h; nt.color = color;
+        nt.addr_u = nt.addr_v = 1;
+        if (!nv2a_backend_decode_texture(&nt, px))
+            return;
+        snprintf(path, sizeof path, "sdmc:/switch/mcdub3remix-nx/dkdump/cap_%08X_%08X.bmp", va, hh);
+        f = fopen(path, "wb");
+        if (f) {
+            uint8_t hdr[54] = { 'B', 'M' };
+            uint32_t sz = 54 + w * h * 4, y;
+            memcpy(hdr + 2, &sz, 4);
+            hdr[10] = 54; hdr[14] = 40;
+            memcpy(hdr + 18, &w, 4);
+            memcpy(hdr + 22, &h, 4);
+            hdr[26] = 1; hdr[28] = 32;
+            fwrite(hdr, 1, 54, f);
+            for (y = h; y-- > 0;)
+                fwrite(px + (size_t)y * w, 4, w, f);
+            fclose(f);
+        }
+    }
+}
+
 static void flog_draw(const Nv2aRawBatch *b, const DkSurf *s, const DkDepthBuf *d)
 {
-    char sig[256];
+    char sig[1536];
     int i, n;
     const uint32_t *r = b->regs;
+    int cap = cap_on();
     n = snprintf(sig, sizeof sig, "draw -> %08X (%ux%u%s) xform %u prim %u tex",
                  s->va, s->w, s->h, d ? " +z" : "", b->xform, b->prim);
     for (i = 0; i < 4; i++) {
@@ -3018,9 +3597,21 @@ static void flog_draw(const Nv2aRawBatch *b, const DkSurf *s, const DkDepthBuf *
             continue;
         n += snprintf(sig + n, sizeof sig - (size_t)n, " %d:%08X/%02X%s", i, b->tex_va[i],
                       (r[base + 1] >> 8) & 0xFF, surf_find(b->tex_va[i]) ? "rt" : "");
+        if (cap)
+            n += snprintf(sig + n, sizeof sig - (size_t)n,
+                          "[fmt %08X addr %08X c0 %08X c1 %08X filt %08X rect %08X pal %08X/%08X]",
+                          r[base + 1], r[base + 2], r[base + 3], r[base + 4], r[base + 5],
+                          r[base + 7], r[base + 8], b->pal_va[i]);
+        if (cap && !surf_find(b->tex_va[i]))
+            cap_tex(i, b->tex_va[i], r, base, sig, &n, sizeof sig);
         if (surf_find(b->tex_va[i]))
             dump_want(b->tex_va[i]);
     }
+    if (cap)
+        n += snprintf(sig + n, sizeof sig - (size_t)n,
+                      " | psh %08X blend %u %08X %08X eq %08X alphatest %u cull %u",
+                      r[0x1E70 / 4], r[0x0304 / 4], r[0x0344 / 4], r[0x0348 / 4],
+                      r[0x034C / 4], r[0x0300 / 4], r[0x0308 / 4]);
     if (strcmp(sig, s_flog_sig)) {
         flog_flush();
         snprintf(s_flog_sig, sizeof s_flog_sig, "%s", sig);
@@ -3147,6 +3738,7 @@ static void post_pass(const DkShader *fs, const DkImageView *src, const DkImageV
 
     dkCmdBufBarrier(s_cb, DkBarrier_Fragments, DkInvalidateFlags_Image);
     dkCmdBufBindRenderTarget(s_cb, dst, NULL);
+    ms_bind(1);
     dkCmdBufSetViewports(s_cb, 0, &vp, 1);
     dkCmdBufSetScissors(s_cb, 0, &sc, 1);
     dkRasterizerStateDefaults(&rs);
@@ -3218,6 +3810,7 @@ static int post_present(DkSurf *s, uint32_t sw, uint32_t sh, const DkImageView *
         post_pass(easu, in, &s_post_b.view, 0, 0, rc[2], rc[3], u);
         u[0] = u[1] = u[2] = u[3] = 0.0f;
         u[4] = ow; u[5] = oh; u[6] = u[7] = 0.0f;
+        u[9] = 1.0f;                         /* RCAS noise removal */
         u[11] = s_pic.sharp > 0.0f ? exp2f(-2.0f * (1.0f - s_pic.sharp)) : 0.0f;
         post_pass(rcas, &s_post_b.view, out, rc[0], rc[1], rc[2], rc[3], u);
     }
@@ -3238,6 +3831,22 @@ void nv2a_dk_set_aniso(int a)
     a = a < 1 ? 1 : a > 16 ? 16 : a;
     if (a != s_pic.aniso) { s_pic.aniso = a; s_pic_dirty = 1; }
 }
+/* Dynamic resolution: the lowest fraction (0 off), at once. */
+void nv2a_dk_set_drs(double lowest)
+{
+    pic_init();
+    s_drs_min = lowest <= 0.0 || lowest >= 1.0 ? 0.0 : lowest < 0.4 ? 0.4 : lowest;
+    if (s_drs_k < s_drs_min || s_drs_min == 0.0)
+        s_drs_k = 1.0;
+}
+
+/* MSAA samples (1 off, 2, 4): every surface made again as the menu closes. */
+void nv2a_dk_set_msaa(int samples)
+{
+    pic_init();
+    s_msaa_next = samples >= 4 ? 4 : samples >= 2 ? 2 : 1;
+}
+
 void nv2a_dk_set_ui_scale(int k)
 {
     pic_init();
@@ -3287,6 +3896,7 @@ static void surfaces_drop(void)
     for (i = 0; i < DK_MAX_SURF; i++)
         if (s_surf[i].im.mem) {
             garbage_add(s_surf[i].im.mem);
+            garbage_add(s_surf[i].ms.mem);
             memset(&s_surf[i], 0, sizeof s_surf[i]);
         }
     for (i = 0; i < DK_MAX_DEPTH; i++)
@@ -3352,6 +3962,12 @@ static void menu_loop(DkSurf *shown)
         surfaces_drop();
     }
     s_scale_next = -1.0;
+    if (s_msaa_next > 0 && s_msaa_next != s_msaa) {
+        LOGE("in-game menu: MSAA %dx -> %dx\n", s_msaa, s_msaa_next);
+        s_msaa = s_msaa_next;
+        surfaces_drop();
+    }
+    s_msaa_next = -1;
     if (s_pic_dirty) {
         /* Samplers (anisotropy) and textures (UI art) made again: the GPU
          * is idle first, nothing in flight reads the old ones. */
@@ -3388,7 +4004,7 @@ static void dk_clear(const Nv2aSurface *sf, const Nv2aRenderState *rs,
     }
     bind_targets(s, d);
     s->gen++;
-    sc.x = 0; sc.y = 0; sc.width = s->pw; sc.height = s->ph;
+    sc.x = 0; sc.y = 0; sc.width = s->dw; sc.height = s->dh;
     if (s_regs) {
         uint32_t hz = s_regs[0x1D98 / 4], vt = s_regs[0x1D9C / 4];
         uint32_t x0 = (hz & 0xFFFF) * s->aa_sx, x1 = ((hz >> 16) + 1) * s->aa_sx;
@@ -3396,10 +4012,10 @@ static void dk_clear(const Nv2aSurface *sf, const Nv2aRenderState *rs,
         if (x1 > s->w) x1 = s->w;
         if (y1 > s->h) y1 = s->h;
         if (x1 > x0 && y1 > y0) {
-            sc.x = to_stored(x0, s->pw, s->w);
-            sc.y = to_stored(y0, s->ph, s->h);
-            sc.width = to_stored(x1, s->pw, s->w) - sc.x;
-            sc.height = to_stored(y1, s->ph, s->h) - sc.y;
+            sc.x = to_stored(x0, s->dw, s->w);
+            sc.y = to_stored(y0, s->dh, s->h);
+            sc.width = to_stored(x1, s->dw, s->w) - sc.x;
+            sc.height = to_stored(y1, s->dh, s->h) - sc.y;
         }
     }
     set_scissor(&sc);
@@ -3419,6 +4035,47 @@ static void dk_clear(const Nv2aSurface *sf, const Nv2aRenderState *rs,
         dkCmdBufClearDepthStencil(s_cb, cz, cz ? (float)((double)z / (double)zmax) : 1.0f,
                                   cs ? 0xFF : 0, (uint8_t)(zstencil & 0xFF));
     }
+}
+
+/* A draw that samples the surface it draws into (DK54, 2026-12-17). MC3
+ * keeps the ground around the car -- tyre marks, the neon's glow on the
+ * road -- in a 256x256 target and moves it along as the car drives by
+ * drawing it into itself, offset. Read and written in the same draw, the
+ * GPU's texture cache gave back whatever it held: the glow smeared down the
+ * tyre marks as bright blue, yellow or red streaks, a different colour each
+ * time (never under the OpenGL renderer). The draw now reads a copy made
+ * just before it. */
+static DkImg    s_fbc;
+static uint32_t s_fbc_w, s_fbc_h;
+
+static const DkImageView *feedback_copy(DkSurf *t)
+{
+    DkImageRect rc;
+    if (!s_fbc.mem || s_fbc_w != t->pw || s_fbc_h != t->ph) {
+        if (s_fbc.mem)
+            garbage_add(s_fbc.mem);
+        memset(&s_fbc, 0, sizeof s_fbc);
+        if (!img_make(&s_fbc, t->pw, t->ph, 1, DkImageFormat_BGRA8_Unorm,
+                      DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine, 0)) {
+            memset(&s_fbc, 0, sizeof s_fbc);
+            return &t->im.view;
+        }
+        s_fbc_w = t->pw;
+        s_fbc_h = t->ph;
+    }
+    rc.x = 0; rc.y = 0; rc.z = 0;
+    rc.width = t->pw; rc.height = t->ph; rc.depth = 1;
+    dkCmdBufBarrier(s_cb, DkBarrier_Full, 0);
+    dkCmdBufBlitImage(s_cb, &t->im.view, &rc, &s_fbc.view, &rc, 0, 0);
+    dkCmdBufBarrier(s_cb, DkBarrier_Full, DkInvalidateFlags_Image);
+    s_rt = NULL;                         /* bound again, with its barrier */
+    s_rt_depth = NULL;
+    {
+        static int told;
+        if (!told++)
+            LOGE("[surf] %08X %ux%u sampled while drawn into: read from a copy\n", t->va, t->w, t->h);
+    }
+    return &s_fbc.view;
 }
 
 static void dk_draw_raw(const Nv2aRawBatch *b)
@@ -3483,6 +4140,15 @@ static void dk_draw_raw(const Nv2aRawBatch *b)
         uint64_t tt = ns_now();
         for (i = 0; i < 4; i++)
             stage_image(r, (int)i, tscale[i], &views[i], &skeys[i]);
+        {
+            const DkImageView *cp = NULL;
+            for (i = 0; i < 4; i++)
+                if (views[i] == &s->im.view && !s->ms.mem) {
+                    if (!cp)
+                        cp = feedback_copy(s);
+                    views[i] = cp;
+                }
+        }
         s_st.ns_tex += ns_now() - tt;
     }
     { uint64_t tt = ns_now(); s_st.ns_pre += tt - t0; t0 = tt; }
@@ -3506,7 +4172,7 @@ static void dk_draw_raw(const Nv2aRawBatch *b)
             tmp.surf[0] = 2.0f / (float)s->w;
             tmp.surf[1] = 2.0f / (float)s->h;
             tmp.surf[2] = 1.0f / (float)zmax_of(r);
-            tmp.surf[3] = 0.5f - 0.5f * (float)s->w / (float)s->pw; /* see nv2a_snap */
+            tmp.surf[3] = 0.5f - 0.5f * (float)s->w / (float)s->dw; /* see nv2a_snap */
             memcpy(tmp.m, b->composite, sizeof tmp.m);
             memcpy(tmp.vpoff, b->vp_offset, sizeof tmp.vpoff);
             tmp.aa[0] = b->aa_sx > 0 ? b->aa_sx : 1.0f;
@@ -3560,6 +4226,27 @@ static void dk_draw_raw(const Nv2aRawBatch *b)
             last_epoch = s_ring_epoch;
         }
         dkCmdBufBindUniformBuffer(s_cb, DkStage_Vertex, 6, ga, DK_CONST_SIZE);
+    }
+    if (b->xform != 2) {
+        /* The fixed-function shader's texgen, texture matrices and lights
+         * (gl_vsh.c's VsF): shared by most fixed-function draws, so the last
+         * copy is bound again while it lasts, as the constants above. */
+        static FfpBlock  last;
+        static DkGpuAddr last_ga;
+        static uint32_t  last_epoch = ~0u;
+        FfpBlock tmp;
+        ffp_block(r, &tmp);
+        if (last_epoch == s_ring_epoch && !memcmp(&last, &tmp, sizeof tmp)) {
+            ga = last_ga;
+        } else {
+            void *c = ring_alloc(sizeof(FfpBlock), DK_UNIFORM_BUF_ALIGNMENT, &ga);
+            if (!c) return;
+            memcpy(c, &tmp, sizeof tmp);
+            last = tmp;
+            last_ga = ga;
+            last_epoch = s_ring_epoch;
+        }
+        dkCmdBufBindUniformBuffer(s_cb, DkStage_Vertex, 7, ga, align_up(sizeof(FfpBlock), 16));
     }
     { uint64_t tt = ns_now(); s_st.ns_uni += tt - t0; t0 = tt; }
     for (i = 0; i < 4; i++)
@@ -3625,8 +4312,161 @@ static void dk_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     (void)s; (void)b;                        /* draw_raw handles every batch */
 }
 
+/* ── GPU copies of textures, checked (DK56, 2026-12-17) ───────────────
+ *
+ * The neon under the car came out in a wrong colour, and right again as
+ * soon as anything made every texture anew -- with the guest's bytes the
+ * same all along (full hashes, DK55). So the image on the GPU was not what
+ * was uploaded. Every frame a few small DXT images in use are read back
+ * (level 0, as stored: DXT blocks are linear on the Xbox too) and compared
+ * with guest memory; one that differs while the guest's bytes are still
+ * those uploaded is logged and uploaded again. */
+#define VRF_BYTES (256u << 10)
+#define VRF_MAX 16
+static DkMemBlock s_vrf_mem;
+static struct { DkTex *t; DkMemBlock im; uint32_t va, bytes, off, frame, changed; } s_vrf[VRF_MAX];
+static int s_nvrf, s_vrf_off = -1;
+static uint32_t s_vrf_next, s_vrf_checked, s_vrf_bad;
+
+static void tex_verify(void)
+{
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    uint32_t off = 0, k;
+    int i;
+
+    if (s_vrf_off < 0) {
+        const char *e = getenv("RECOMP_DK_TEXVERIFY");
+        s_vrf_off = !(e && e[0] == '1');
+    }
+    if (s_vrf_off)
+        return;
+    if (!s_vrf_mem) {
+        s_vrf_mem = block_make(VRF_BYTES, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+        if (!s_vrf_mem) { s_vrf_off = 1; return; }
+    }
+    if (s_nvrf) {
+        const uint8_t *cpu = (const uint8_t *)dkMemBlockGetCpuAddr(s_vrf_mem);
+        int bad = 0, n = 0;
+        if (s_frame - s_vrf[0].frame < 4)
+            return;                              /* still on its way back */
+        for (i = 0; i < s_nvrf; i++) {
+            DkTex *t = s_vrf[i].t;
+            uint32_t j;
+            if (t->im.mem != s_vrf[i].im || t->va != s_vrf[i].va || t->changed_at != s_vrf[i].changed
+                || t->stale || bytes_hash_full(t->va, t->chain) != t->scrub)
+                continue;                        /* made again, or the guest changed it */
+            n++;
+            if (!memcmp(cpu + s_vrf[i].off, mem + t->va, s_vrf[i].bytes))
+                continue;
+            bad++;
+            for (j = 0; j < s_vrf[i].bytes && cpu[s_vrf[i].off + j] == mem[t->va + j]; j++) { }
+            if (s_vrf_bad++ < 40)
+                LOGE("[texverify] %08X format %02X %ux%u levels %u: the GPU's copy differs from "
+                     "byte %u of %u, %u frames after its upload: uploaded again\n",
+                     t->va, t->color, t->w, t->h, t->levels, j, s_vrf[i].bytes,
+                     s_vrf[i].frame - t->changed_at);
+            t->stale = 1;
+        }
+        s_vrf_checked += (uint32_t)n;
+        s_nvrf = 0;
+        if (s_vrf_checked == (uint32_t)n && n >= 4 && bad == n) {
+            /* Every one differs: the read-back layout is not the guest's,
+             * the check would only re-upload all the time. */
+            LOGE("[texverify] read-back layout differs from the guest's: check off\n");
+            s_vrf_off = 1;
+        }
+    }
+    for (k = 0; k < DK_MAX_TEX && s_nvrf < VRF_MAX; k++) {
+        DkTex *t = &s_tex[(s_vrf_next + k) % DK_MAX_TEX];
+        uint32_t bytes;
+        DkImageView v;
+        DkImageRect rc;
+        DkCopyBuf cb;
+        if (!t->im.mem || t->stale || t->face || t->up > 1 || t->pitch
+            || (t->color != 0x0C && t->color != 0x0E && t->color != 0x0F)
+            || t->fmt == DkImageFormat_BGRA8_Unorm                /* decoded (DK58) */
+            || s_frame - t->used > 2 || t->w < 4 || t->h < 4)
+            continue;
+        bytes = tex_bytes(t->color, t->w, t->h, 0);
+        if (bytes > 65536 || off + bytes > VRF_BYTES)
+            continue;
+        if (!s_nvrf)
+            dkCmdBufBarrier(s_cb, DkBarrier_Full, 0);
+        v = t->im.view;
+        if (t->levels > 1) {
+            v.mipLevelOffset = 0;
+            v.mipLevelCount = 1;
+        }
+        rc.x = 0; rc.y = 0; rc.z = 0; rc.width = t->w; rc.height = t->h; rc.depth = 1;
+        memset(&cb, 0, sizeof cb);
+        cb.addr = dkMemBlockGetGpuAddr(s_vrf_mem) + off;
+        dkCmdBufCopyImageToBuffer(s_cb, &v, &rc, &cb, 0);
+        s_vrf[s_nvrf].t = t;
+        s_vrf[s_nvrf].im = t->im.mem;
+        s_vrf[s_nvrf].va = t->va;
+        s_vrf[s_nvrf].bytes = bytes;
+        s_vrf[s_nvrf].off = off;
+        s_vrf[s_nvrf].frame = s_frame;
+        s_vrf[s_nvrf].changed = t->changed_at;
+        s_nvrf++;
+        off += (bytes + 255u) & ~255u;
+    }
+    s_vrf_next = (s_vrf_next + k) % DK_MAX_TEX;
+    if (s_nvrf)
+        dkCmdBufBarrier(s_cb, DkBarrier_Full, 0);
+}
+
+/* The 2D engine's blit between two surfaces the renderer holds (DK56; it
+ * did nothing before). The executor has already copied guest memory, which
+ * is all a texture read from memory needs; as nv2a_gl.c's gl_blit. */
+static void dk_blit_surfaces(const Nv2aBlit *b)
+{
+    DkSurf *src, *dst;
+    uint32_t sw, sh, dw, dh;
+    DkImageRect a, c;
+    if (!ready())
+        return;
+    src = surf_find(b->src_va);
+    dst = surf_find(b->dst_va);
+    if (!src || !dst || src == dst)
+        return;
+    sw = b->sx < src->w ? src->w - b->sx : 0;
+    sh = b->sy < src->h ? src->h - b->sy : 0;
+    dw = b->dx < dst->w ? dst->w - b->dx : 0;
+    dh = b->dy < dst->h ? dst->h - b->dy : 0;
+    if (sw > b->w) sw = b->w;
+    if (sh > b->h) sh = b->h;
+    if (dw > sw) dw = sw;
+    if (dh > sh) dh = sh;
+    if (!dw || !dh)
+        return;
+    surf_resolve(src);
+    a.x = to_stored(b->sx, src->pw, src->w); a.y = to_stored(b->sy, src->ph, src->h); a.z = 0;
+    a.width = to_stored(b->sx + dw, src->pw, src->w) - a.x;
+    a.height = to_stored(b->sy + dh, src->ph, src->h) - a.y;
+    a.depth = 1;
+    c.x = to_stored(b->dx, dst->pw, dst->w); c.y = to_stored(b->dy, dst->ph, dst->h); c.z = 0;
+    c.width = to_stored(b->dx + dw, dst->pw, dst->w) - c.x;
+    c.height = to_stored(b->dy + dh, dst->ph, dst->h) - c.y;
+    c.depth = 1;
+    if (!a.width || !a.height || !c.width || !c.height
+        || a.x + a.width > src->pw || a.y + a.height > src->ph
+        || c.x + c.width > dst->pw || c.y + c.height > dst->ph)
+        return;
+    dkCmdBufBarrier(s_cb, DkBarrier_Full, 0);
+    dkCmdBufBlitImage(s_cb, &src->im.view, &a, &dst->im.view, &c, 0, 0);
+    dkCmdBufBarrier(s_cb, DkBarrier_Full, DkInvalidateFlags_Image);
+    s_rt = NULL;
+    s_rt_depth = NULL;
+    dst->gen++;
+    if (dst->vw_frame != s_frame || dst->vw < src->vw)
+        dst->vw = src->vw;
+    dst->vw_frame = s_frame;
+}
+
 static void dk_blit(const Nv2aBlit *b)
 {
+    dk_blit_surfaces(b);
     if (flog_on()) {
         flog_flush();
         fprintf(stderr, "  [DKF] frame %u blit %08X (%u,%u) -> %08X (%u,%u) %ux%u fmt %u%s%s\n",
@@ -3671,9 +4511,15 @@ static void dk_flip(void)
             dump_want(s->va);
         dump_record();
     }
+    if (s_texcheck > 0) {
+        uint64_t t0 = armTicksToNs(armGetSystemTick());
+        tex_scrub();
+        s_st.ns_tex += armTicksToNs(armGetSystemTick()) - t0;
+    }
     s_frame++;
     diag_tick();
 
+    tex_verify();
     gpu_check("before the present");
     present(s, 0);
     dump_write(dump_frame);
@@ -3700,8 +4546,12 @@ static void present(DkSurf *s, int with_menu)
     slot = dkQueueAcquireImage(s_queue, s_swapchain);
     if (s_f->ts_mem)
         dkCmdBufReportCounter(s_cb, DkCounter_Timestamp, dkMemBlockGetGpuAddr(s_f->ts_mem) + 16);
+    if (s && s_drew_any)
+        surf_resolve(s);
     dkCmdBufBarrier(s_cb, DkBarrier_Fragments, DkInvalidateFlags_Image);
     dkCmdBufBindRenderTarget(s_cb, &s_sc_view[slot], NULL);
+    s_ms_cur = -1;
+    ms_bind(1);
     {
         DkScissor sc = { 0, 0, DK_SC_W, DK_SC_H };
         DkViewport vp = { 0, 0, DK_SC_W, DK_SC_H, 0.0f, 1.0f };
@@ -3717,8 +4567,8 @@ static void present(DkSurf *s, int with_menu)
         nv2a_present_rect((float)vw / (float)s->aa_sx, (float)s->h / (float)s->aa_sy,
                           DK_SC_W, DK_SC_H, rc);
         src.x = 0; src.y = 0; src.z = 0;
-        src.width = (uint32_t)((uint64_t)s->pw * vw / s->w);
-        src.height = s->ph;
+        src.width = (uint32_t)((uint64_t)(s->dw ? s->dw : s->pw) * vw / s->w);
+        src.height = s->dh ? s->dh : s->ph;
         src.depth = 1;
         dst.x = (uint32_t)rc[0]; dst.y = (uint32_t)rc[1]; dst.z = 0;
         dst.width = (uint32_t)rc[2]; dst.height = (uint32_t)rc[3]; dst.depth = 1;
@@ -3782,6 +4632,52 @@ void nv2a_gl_queue_stats(double secs, int *gl_idle_pct, int *exec_wait_pct)
 }
 
 extern uint64_t nv2a_raw_prep_ns, nv2a_raw_cull_ns, nv2a_raw_culled, nv2a_raw_batches;
+extern uint64_t nv2a_exec_trap_ns, nv2a_exec_traps, nv2a_exec_stall_ns, nv2a_exec_fbwin_ns;
+extern uint32_t nv2a_exec_mwords[0x800][2];
+extern uint64_t nv2a_exec_scan_ns, nv2a_exec_tick_ns, nv2a_exec_pause_ns, nv2a_exec_loops;
+
+/* The executor's thread, per frame: where its time went (nv2a_pb_exec.c,
+ * xbox_memory_layout.c). The walk holds the renderer's own time (draw path,
+ * flip) and what is left of it is decoding methods and the executor's state. */
+static void exec_split(uint32_t frames)
+{
+    double f = (double)frames, walk = nv2a_exec_scan_ns / 1e6 / f;
+    double rend = (s_st.ns_draw + s_st.ns_flip) / 1e6 / f;
+    double prep = nv2a_raw_prep_ns / 1e6 / f, trap = nv2a_exec_trap_ns / 1e6 / f;
+    double stall = nv2a_exec_stall_ns / 1e6 / f, win = nv2a_exec_fbwin_ns / 1e6 / f;
+    LOGE("[perf] executor thread, ms/frame: pushbuffer walk %.2f = renderer %.2f + batch "
+         "preparation %.2f + traps %.2f (%.1f/frame, waiting on the driver) + flip stall %.2f "
+         "+ framebuffer window %.2f + the rest (method decoding, state) %.2f; hardware ticks %.2f "
+         "(%.0f loops/frame); idle %.2f\n",
+         walk, rend, prep, trap, (double)nv2a_exec_traps / f, stall, win,
+         walk - rend - prep - trap - stall - win, nv2a_exec_tick_ns / 1e6 / f,
+         (double)nv2a_exec_loops / f, nv2a_exec_pause_ns / 1e6 / f);
+    nv2a_exec_trap_ns = nv2a_exec_traps = nv2a_exec_stall_ns = nv2a_exec_fbwin_ns = 0;
+    nv2a_exec_scan_ns = nv2a_exec_tick_ns = nv2a_exec_pause_ns = nv2a_exec_loops = 0;
+    {
+        /* The methods the walk decodes most, words a frame: what the rest
+         * is made of (nv2a_exec_mwords: one-by-one / in bulk). */
+        uint32_t top[12], k, j, m;
+        char line[768];
+        size_t at = 0;
+        for (k = 0; k < 12; k++) {
+            uint64_t best = 0;
+            top[k] = 0xFFFFFFFFu;
+            for (m = 0; m < 0x800; m++) {
+                uint64_t c = nv2a_exec_mwords[m][0] + nv2a_exec_mwords[m][1];
+                for (j = 0; j < k && top[j] != m; j++) { }
+                if (j == k && c > best) { best = c; top[k] = m; }
+            }
+            if (top[k] == 0xFFFFFFFFu)
+                break;
+            at += (size_t)snprintf(line + at, sizeof line - at, " %04X %.0f+%.0f;", top[k] * 4,
+                                   nv2a_exec_mwords[top[k]][0] / f, nv2a_exec_mwords[top[k]][1] / f);
+            if (at >= sizeof line) break;
+        }
+        LOGE("[perf] methods, words/frame (one by one + in bulk):%s\n", line);
+        memset(nv2a_exec_mwords, 0, sizeof nv2a_exec_mwords);
+    }
+}
 
 void nv2a_gl_prof_stats(double secs, char *out, size_t n)
 {
@@ -3789,6 +4685,7 @@ void nv2a_gl_prof_stats(double secs, char *out, size_t n)
     uint32_t frames = s_frame - last_frame;
     (void)secs;
     if (!frames) frames = 1;
+    exec_split(frames);          /* before nv2a_raw_prep_ns is reset below */
     if (n) {
         size_t k;
         snprintf(out, n, "(executor: batch preparation %.2f ms/frame, of it the CPU cull %.2f; "
@@ -3803,7 +4700,8 @@ void nv2a_gl_prof_stats(double secs, char *out, size_t n)
     if (n)
         snprintf(out, n,
                  "deko3d: %.0f draws/frame (%.0f drawn, %.0f without a packed program, %llu too big), "
-                 "draw path %.2f ms/frame (textures %.2f), %.1f texture uploads/frame (%.0f KB), "
+                 "draw path %.2f ms/frame (textures %.2f, %.0f KB hashed in full, %u stale found by the scrub), "
+                 "%.1f texture uploads/frame (%.0f KB), "
                  "%llu mid-frame flushes, %llu extra command blocks, %u programs (%u missing from the pack); "
                  "per frame ms: before %.2f, state %.2f, uniforms %.2f (constants reused %.0f), texture handles %.2f, "
                  "vertices %.2f (%.0f KB, %.0f converted), indices+draw %.2f (%.0f KB); flip %.2f "
@@ -3812,6 +4710,7 @@ void nv2a_gl_prof_stats(double secs, char *out, size_t n)
                  (double)s_st.draws / frames, (double)s_st.drawn / frames,
                  (double)s_st.no_prog / frames, (unsigned long long)s_st.no_room,
                  s_st.ns_draw / 1e6 / frames, s_st.ns_tex / 1e6 / frames,
+                 s_st.hashed / 1024.0 / frames, s_st.scrub_stale,
                  (double)s_st.texs / frames, s_st.tex_bytes / 1024.0 / frames,
                  (unsigned long long)s_st.flushes, (unsigned long long)s_st.cmd_extra,
                  s_nprog, s_prog_missing,
@@ -3850,6 +4749,12 @@ void nv2a_gl_prof_stats(double secs, char *out, size_t n)
     memset(s_tt, 0, sizeof s_tt);
     if (s_hd_asked || s_hd_up)
         LOGE("[perf] HD pack: %u replacements asked, %u uploaded so far\n", s_hd_asked, s_hd_up);
+    if (s_drs_n) {
+        LOGE("[perf] dynamic resolution: %.0f%% of the render scale on average (lowest %.0f%%, "
+             "budget %.1f ms of GPU), MSAA %dx\n", (double)s_drs_sum / (double)s_drs_n,
+             s_drs_min * 100.0, s_drs_budget, s_msaa);
+        s_drs_sum = s_drs_n = 0;
+    }
     LOGE("[perf] memory: %llu MB free, textures %llu MB, %u textures refused for room\n",
          (unsigned long long)(mem_free() >> 20), (unsigned long long)(s_tex_bytes >> 20), s_mem_refused);
     if (clk_init()) {

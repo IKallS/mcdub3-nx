@@ -2863,8 +2863,75 @@ static struct {
     uint32_t prev_regs[0x2000 / 4];
 } s_cull = { .on = -1 };
 
+static int cull_bbox_scan(uint32_t lo, uint32_t nv, float bmin[3], float bmax[3]);
+
+/* The box of a mesh in the title's own vertex arrays, remembered: it is in
+ * model space, so a static mesh keeps it however it moves, and the scan
+ * over every vertex was most of the cull's ~3 ms a frame over ~1900 batches
+ * (DK33). Checked against nine vertices spread over the range (positions
+ * the CPU rewrites -- particles, skids -- change in them), else scanned
+ * again. Inline arrays are never kept: they are new with every batch. */
+#define BBOX_CACHE 4096
+static struct {
+    uint32_t offset, fmt, lo, nv, sample;
+    float    bmin[3], bmax[3];
+    int      ok;
+} s_bbox[BBOX_CACHE];
+
+static uint32_t bbox_sample(const VertexAttr *a, uint32_t lo, uint32_t nv)
+{
+    const uint8_t *base = (const uint8_t *)xbox_GetMemoryOffset() + a->offset;
+    uint32_t h = 2166136261u, k, bytes = a->size * (a->type == 2 ? 4u : 2u);
+    if (bytes > 12) bytes = 12;
+    for (k = 0; k <= 8; k++) {
+        uint32_t i = lo + (uint32_t)(((uint64_t)(nv - 1) * k) / 8), j, v[3] = { 0, 0, 0 };
+        memcpy(v, base + (size_t)i * a->stride, bytes);
+        for (j = 0; j < 3; j++)
+            h = (h ^ v[j]) * 16777619u;
+    }
+    return h;
+}
+
 /* Bounding box of attribute 0 over gathered vertices lo .. lo+nv-1. */
 static int cull_bbox(uint32_t lo, uint32_t nv, float bmin[3], float bmax[3])
+{
+    const VertexAttr *a = &s_gpu.attr[0];
+    uint32_t fmt, slot, sample;
+    int ok;
+
+    /* Small meshes are scanned whole, never kept: nine sampled vertices
+     * cover a long mesh poorly and a small one costs little to scan. The
+     * neon under the car broke into dots or bars after a race (DK43,
+     * 2026-12-16): a cached box suspected (DK44). */
+    if (s_gpu.inline_active || !a->offset || !a->size || !a->stride || a->size > 4 || !nv
+        || nv <= 64)
+        return cull_bbox_scan(lo, nv, bmin, bmax);
+    fmt = a->type | a->size << 8 | a->stride << 16;
+    slot = ((a->offset * 2654435761u) ^ (lo * 40503u) ^ (nv * 2246822519u) ^ fmt) & (BBOX_CACHE - 1);
+    sample = bbox_sample(a, lo, nv);
+    if (s_bbox[slot].offset == a->offset && s_bbox[slot].fmt == fmt && s_bbox[slot].lo == lo
+        && s_bbox[slot].nv == nv && s_bbox[slot].sample == sample) {
+        if (!s_bbox[slot].ok)
+            return 0;
+        memcpy(bmin, s_bbox[slot].bmin, sizeof s_bbox[slot].bmin);
+        memcpy(bmax, s_bbox[slot].bmax, sizeof s_bbox[slot].bmax);
+        return 1;
+    }
+    ok = cull_bbox_scan(lo, nv, bmin, bmax);
+    s_bbox[slot].offset = a->offset;
+    s_bbox[slot].fmt = fmt;
+    s_bbox[slot].lo = lo;
+    s_bbox[slot].nv = nv;
+    s_bbox[slot].sample = sample;
+    s_bbox[slot].ok = ok;
+    if (ok) {
+        memcpy(s_bbox[slot].bmin, bmin, sizeof s_bbox[slot].bmin);
+        memcpy(s_bbox[slot].bmax, bmax, sizeof s_bbox[slot].bmax);
+    }
+    return ok;
+}
+
+static int cull_bbox_scan(uint32_t lo, uint32_t nv, float bmin[3], float bmax[3])
 {
     const VertexAttr *a = &s_gpu.attr[0];
     const uint8_t *base;
@@ -3339,11 +3406,49 @@ static uint64_t raw_now(void)
     return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
 }
 
+/* Where the executor's thread spends its time, for the back end's perf
+ * report (nv2a_gl_prof_stats): traps it waited on the driver for, FLIP_STALL
+ * waits, the framebuffer window's present; and in the ack thread
+ * (xbox_memory_layout.c) the pushbuffer walk, the hardware ticks and the
+ * idle pauses. Summed here, read and reset by the report. */
+uint64_t nv2a_exec_trap_ns, nv2a_exec_traps, nv2a_exec_stall_ns, nv2a_exec_fbwin_ns;
+uint64_t nv2a_exec_scan_ns, nv2a_exec_tick_ns, nv2a_exec_pause_ns, nv2a_exec_loops;
+uint64_t nv2a_exec_now_ns(void) { return raw_now(); }
+
 static void raw_batch_inner(uint64_t t0);
 
 static void raw_batch(void)
 {
     raw_batch_inner(raw_now());
+}
+
+/* Frame capture (the Switch menu's "Capturar frame", nv2a_dk_capture):
+ * the batches the CPU cull drops never reach the renderer's frame log, so
+ * they are logged here; and the vertices of small triangle fans (the neon
+ * under the car, DK44) with their texture coordinates. */
+extern int nv2a_dk_capturing(void) __attribute__((weak));
+static void cap_batch_log(uint32_t lo, uint32_t nv, int culled)
+{
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    const VertexAttr *p = &s_gpu.attr[0], *t = &s_gpu.attr[9];
+    uint32_t i, n;
+
+    fprintf(stderr, "  [DKC] %s prim %u verts %u..%u (%u idx) pos %08X/%u.%u.%u tc0 %08X/%u.%u.%u tex0 %08X fmt %08X inline %d\n",
+            culled ? "CULLED" : "drawn ", s_gpu.prim, lo, lo + nv - 1, s_gpu.idx_count,
+            p->offset, p->type, p->size, p->stride, t->offset, t->type, t->size, t->stride,
+            s_reg[0x1B00u / 4], s_reg[0x1B04u / 4], s_gpu.inline_active);
+    if (s_gpu.inline_active || (!culled && s_gpu.prim != 7) || nv > 64)
+        return;
+    n = nv < 12 ? nv : 12;
+    for (i = 0; i < n; i++) {
+        float v[4] = { 0, 0, 0, 0 }, c[4] = { 0, 0, 0, 0 };
+        if (p->offset && p->type == 2 && p->size <= 4)
+            memcpy(v, mem + p->offset + (size_t)(lo + i) * p->stride, 4u * p->size);
+        if (t->offset && t->type == 2 && t->size <= 4)
+            memcpy(c, mem + t->offset + (size_t)(lo + i) * t->stride, 4u * t->size);
+        fprintf(stderr, "  [DKC]   v%u pos %.3f %.3f %.3f %.3f tc %.4f %.4f\n",
+                lo + i, v[0], v[1], v[2], v[3], c[0], c[1]);
+    }
 }
 
 static void raw_batch_inner(uint64_t t0)
@@ -3366,6 +3471,8 @@ static void raw_batch_inner(uint64_t t0)
     tc = raw_now();
     if (cull_batch(lo, nv)) {
         uint64_t t1 = raw_now();
+        if (nv2a_dk_capturing && nv2a_dk_capturing())
+            cap_batch_log(lo, nv, 1);
         nv2a_raw_cull_ns += t1 - tc;
         nv2a_raw_prep_ns += t1 - t0;
         nv2a_raw_culled++;
@@ -3375,6 +3482,8 @@ static void raw_batch_inner(uint64_t t0)
         return;
     }
     nv2a_raw_cull_ns += raw_now() - tc;
+    if (s_gpu.prim == 7 && nv2a_dk_capturing && nv2a_dk_capturing())
+        cap_batch_log(lo, nv, 0);
     if (nv > s_raw_cap_v) {
         free(s_raw_attrs);
         s_raw_cap_v = nv + 1024;
@@ -4305,9 +4414,104 @@ static int blit_method(uint32_t subch, uint32_t method, uint32_t param)
     return 0;
 }
 
+static int s_exec_seen;   /* nv2a_pb_exec_method has run (its first-call set-up) */
+
+/* Words per 3D-class method, one by one [0] and in bulk [1]: the renderer's
+ * perf report prints the top ones and clears them. */
+uint32_t nv2a_exec_mwords[0x800][2];
+
+/* A run of index or vertex words written non-incrementing (ARRAY_ELEMENT16,
+ * ARRAY_ELEMENT32, INLINE_ARRAY), taken in one go by nv2a_pb_scan instead of
+ * one nv2a_pb_exec_method call per word: MC3's races push ~50 000 such words
+ * a frame, and the per-word path (register shadow, the trap and semaphore
+ * tests, the switch) was most of the executor's 10-13 ms of "method
+ * decoding" (DK31's breakdown, 2026-12-11). Same effect as the calls one by
+ * one; 0 (not taken) for anything else, or while the frame statistics count
+ * methods. Returns the words consumed. */
+/* RECOMP_PB_BULK (in-game menu, live): 0 sends every word one by one, to
+ * tell the bulk path from another fault (DK41). */
+static int s_bulk_on = -1;
+void nv2a_pb_set_bulk(int on) { s_bulk_on = on != 0; }
+
+uint32_t nv2a_pb_exec_bulk(uint32_t subch, uint32_t method, const uint32_t *p, uint32_t n, int inc)
+{
+    uint32_t i, k, w;
+
+    if (s_bulk_on < 0) {
+        const char *e = getenv("RECOMP_PB_BULK");
+        s_bulk_on = !(e && e[0] == '0');
+    }
+    if (!s_bulk_on || subch != 0 || !n || fs_on() || !s_exec_seen)
+        return 0;
+    /* Incrementing: the vertex program and its constants (SET_TRANSFORM_
+     * PROGRAM / _CONSTANT, 0x0B00-0x0BFF), a matrix or two of words before
+     * most draws. Nothing else in nv2a_pb_exec_method claims that range. */
+    if (inc) {
+        if (method < NV097_SET_TRANSFORM_PROGRAM || method >= NV097_SET_TRANSFORM_CONSTANT + 0x80)
+            return 0;
+        k = (NV097_SET_TRANSFORM_CONSTANT + 0x80 - method) / 4;
+        if (k > n) k = n;
+        for (i = 0; i < k; i++) {
+            uint32_t m = method + 4 * i;
+            w = m / 4;
+            if (s_reg[w] != p[i]) {
+                s_reg[w] = p[i];
+                s_reg_dirty[w >> 4] = 1;
+            }
+            vp_method(m, p[i]);
+        }
+        nv2a_exec_mwords[method / 4][1] += k;
+        return k;
+    }
+    switch (method) {
+    case NV097_ARRAY_ELEMENT16:
+        if (s_gpu.prim) {
+            uint32_t *d = s_gpu.idx + s_gpu.idx_count;
+            k = (NV_MAX_INDICES - s_gpu.idx_count) / 2;
+            if (k > n) k = n;
+            for (i = 0; i < k; i++) {
+                uint32_t v = p[i];
+                d[2 * i] = v & 0xFFFFu;
+                d[2 * i + 1] = v >> 16;
+            }
+            s_gpu.idx_count += 2 * k;
+        }
+        break;
+    case 0x1808:                                /* ARRAY_ELEMENT32 */
+        if (s_gpu.prim) {
+            k = NV_MAX_INDICES - s_gpu.idx_count;
+            if (k > n) k = n;
+            memcpy(s_gpu.idx + s_gpu.idx_count, p, (size_t)k * 4);
+            s_gpu.idx_count += k;
+        }
+        break;
+    case NV097_INLINE_ARRAY:
+        if (s_gpu.prim) {
+            k = NV_MAX_INLINE - s_gpu.inline_count;
+            if (k > n) k = n;
+            memcpy(s_gpu.inline_buf + s_gpu.inline_count, p, (size_t)k * 4);
+            s_gpu.inline_count += k;
+        }
+        break;
+    default:
+        return 0;
+    }
+    nv2a_exec_mwords[method / 4][1] += n;
+    w = method / 4;                             /* the shadow holds the last word */
+    if (s_reg[w] != p[n - 1]) {
+        s_reg[w] = p[n - 1];
+        s_reg_dirty[w >> 4] = 1;
+    }
+    return n;
+}
+
 void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 {
     static int inited;
+
+    s_exec_seen = 1;
+    if (subch == 0)
+        nv2a_exec_mwords[(method & 0x1FFCu) / 4][0]++;
 
     if (s_fs.on) {                       /* -1 until first asked, then 0/1 */
         s_fs.sub[subch & 7]++;
@@ -4375,7 +4579,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         ULONGLONG give_up = GetTickCount64() + 2000;
 
         if (InterlockedCompareExchange(&s_trap_hooked, 0, 0)) {
+            uint64_t tt = raw_now();
             trap_deliver_hooked(nv, method, subch, param);
+            nv2a_exec_trap_ns += raw_now() - tt;
+            nv2a_exec_traps++;
             return;
         }
         xbox_Nv2aHoldInterrupts(1);
@@ -4616,7 +4823,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             nv2a_pb_exec_report();
         return;
 
-    case NV097_FLIP_STALL:
+    case NV097_FLIP_STALL: {
+        uint64_t t_stall = raw_now();
         if (InterlockedCompareExchange(&s_flip_hooked, 0, 0)) {
             /* PGRAPH holds here while the buffer it is about to draw into is
              * the one being read (read == write), until the driver retires a
@@ -4654,6 +4862,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             s_gpu.flip_read = s_gpu.flip_write;
             flip_wait_vblank();
         }
+        nv2a_exec_stall_ns += raw_now() - t_stall;
         /* And this is a completed swap, which is what a title's own swap
          * counter counts -- see xbox_Nv2aFrameCounterFlip. */
         xbox_Nv2aFrameCounterFlip();
@@ -4671,8 +4880,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             if (s_gpu.drawn_offset)
                 s_gpu.flip_seen = 1;
             if (pitch) {
+                uint64_t tw = raw_now();
                 xbox_FramebufferWindowSet(dma_resolve(done), pitch);
                 xbox_FramebufferWindowPresent(dma_resolve(done), pitch);
+                nv2a_exec_fbwin_ns += raw_now() - tw;
             }
         }
         fs_report();
@@ -4687,6 +4898,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             }
         }
         return;
+    }
 
     case NV097_SET_TEXTURE_FORMAT:
         s_gpu.tex.color = (param >> 8) & 0xFF;

@@ -42,6 +42,8 @@ static uint32_t s_tot_words, s_tot_unknown, s_tot_jumps, s_tot_segments;
 /* Executing is opt-in separately from surveying: a survey is read-only, while
  * the executor writes to guest memory. */
 extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
+extern uint32_t nv2a_pb_exec_bulk(uint32_t subch, uint32_t method, const uint32_t *p, uint32_t n,
+                                  int inc);
 extern void nv2a_pb_exec_report(void);
 static int s_exec_enabled = -1;
 
@@ -315,8 +317,19 @@ void nv2a_pb_scan(uint32_t put_phys)
             uint32_t subch  = (w >> 13) & 7u;
             uint32_t method =  w & 0x1FFCu;
             int noninc = (w & 0xE0000000u) == 0x40000000u;
+            uint32_t i = 0;
 
-            for (uint32_t i = 0; i < count && s_get < PB_RAM_BYTES; i++) {
+            /* Index and vertex runs in one call (nv2a_pb_exec_bulk), up to
+             * where the per-word loop would stop. */
+            if (count > 1 && s_exec_enabled > 0 && !s_survey && s_get < PB_RAM_BYTES) {
+                uint32_t k = (PB_RAM_BYTES - s_get) / 4;
+                if (k > count) k = count;
+                i = nv2a_pb_exec_bulk(subch, method,
+                                      (const uint32_t *)(mem + (0x80000000u | s_get)), k, !noninc);
+                s_get = (s_get + 4 * i) & PB_PHYS_MASK;
+                words += i;
+            }
+            for (; i < count && s_get < PB_RAM_BYTES; i++) {
                 uint32_t m = noninc ? method : method + i * 4;
                 uint32_t param = *(const uint32_t *)(mem + (0x80000000u | s_get));
                 if (s_survey)

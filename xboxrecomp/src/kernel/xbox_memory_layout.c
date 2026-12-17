@@ -1207,11 +1207,16 @@ static DWORD WINAPI nv2a_flag_thread(LPVOID param)
     return 0;
 }
 
+/* The executor's time split, summed for the perf report (nv2a_pb_exec.c). */
+extern uint64_t nv2a_exec_scan_ns, nv2a_exec_tick_ns, nv2a_exec_pause_ns, nv2a_exec_loops;
+extern uint64_t nv2a_exec_now_ns(void);
+
 static DWORD WINAPI nv2a_ack_thread(LPVOID param)
 {
     volatile uint32_t *regs = (volatile uint32_t *)param;
     int prepared = 0;
     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
+        uint64_t t_loop = nv2a_exec_now_ns(), scan_ns = 0;
         if (!prepared) {
             /* The back end's slow set-up before the title draws (prepare). */
             extern int nv2a_backend_prepare(void);   /* nv2a_pb_exec.c */
@@ -1307,7 +1312,12 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                         LARGE_INTEGER a, b;
                         if (!f.QuadPart) { QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t_last); }
                         QueryPerformanceCounter(&a);
-                        nv2a_pb_scan(put);
+                        {
+                            uint64_t ts = nv2a_exec_now_ns();
+                            nv2a_pb_scan(put);
+                            scan_ns = nv2a_exec_now_ns() - ts;
+                            nv2a_exec_scan_ns += scan_ns;
+                        }
                         QueryPerformanceCounter(&b);
                         busy += b.QuadPart - a.QuadPart;
                         if (b.QuadPart - t_last.QuadPart > f.QuadPart) {
@@ -1386,7 +1396,11 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
             static uint32_t prev_put;
             uint32_t put = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
             uint32_t get = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET);
+            uint64_t tp = nv2a_exec_now_ns();
+            nv2a_exec_tick_ns += tp - t_loop - scan_ns;    /* the loop's hardware ticks */
             nv2a_thread_pause(put != prev_put || get != put);
+            nv2a_exec_pause_ns += nv2a_exec_now_ns() - tp;
+            nv2a_exec_loops++;
             prev_put = put;
         }
     }

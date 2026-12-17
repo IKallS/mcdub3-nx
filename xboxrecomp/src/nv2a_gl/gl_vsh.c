@@ -659,8 +659,121 @@ float nv2a_ffp_fog_factor(const uint32_t *r, const float pos[4], float spec_a)
     return f1[0] + exp2f(-d * d * f1[1] * f1[1] * 32.0f) - 1.5f;
 }
 
+/* The deko3d renderer's fixed-function vertex shader (nv2a_shader_ffp_ext,
+ * set by nv2a_dk.c and tools/dkpack/dkgen.c): the one below plus what the
+ * NV2A's transform unit does to a fixed-function vertex besides the
+ * position -- texture coordinate generation (SET_TEXGEN_S..Q, planes
+ * 0x840), the texture matrices (0x420 / 0x6C0) and vertex lighting (0x314,
+ * lights 0x1000 + 0x80 each), as xemu's vsh-ff does them. Without them
+ * Midnight Club 3's neon light pass, which draws the ground and the skid
+ * marks near the car again with the 64x32 glow, used the marks' own
+ * coordinates and full colour: dots and bars in the neon's colour on every
+ * skid mark (DK33-45, 2026-12-16). Its data: the VsF block, binding 7
+ * (nv2a_dk.c's FfpBlock).
+ *
+ * ponytail: no specular, no back lights, no skinning, no emission from the
+ * colour material; normals through the model-view rows (exact for
+ * rotations and uniform scale). */
+int nv2a_shader_ffp_ext;
+
+static const char ffp_ext_body[] =
+    "layout(std140, set = 0, binding = 7) uniform VsF {\n"
+    "    ivec4 f_on;      /* lighting, light mask, colour material, unused */\n"
+    "    ivec4 f_tg[4];   /* texgen S T R Q per stage: 0 off 1 eye 2 object 3 sphere 4 reflection 5 normal */\n"
+    "    vec4 f_tgp[16];  /* texgen planes, stage * 4 + coordinate */\n"
+    "    vec4 f_tm[16];   /* texture matrix rows, identity where off */\n"
+    "    vec4 f_amb;      /* scene ambient, material alpha */\n"
+    "    vec4 f_la[8];    /* light ambient */\n"
+    "    vec4 f_ld[8];    /* light diffuse */\n"
+    "    vec4 f_lp[8];    /* local position, range */\n"
+    "    vec4 f_lt[8];    /* local attenuation, kind */\n"
+    "    vec4 f_lv[8];    /* infinite direction */\n"
+    "    vec4 f_ls[8];    /* spot direction */\n"
+    "};\n"
+    NV2A_FFP_FOG_GLSL
+    "vec4 nv2a_texgen(int st, vec4 tin, vec4 eye, vec3 n) {\n"
+    "    vec4 t = tin;\n"
+    "    vec3 u = normalize(eye.xyz);\n"
+    "    vec3 rf = reflect(u, n);\n"
+    "    float m = 2.0 * sqrt(rf.x * rf.x + rf.y * rf.y + (rf.z + 1.0) * (rf.z + 1.0));\n"
+    "    for (int c = 0; c < 4; c++) {\n"
+    "        int g = f_tg[st][c];\n"
+    "        if (g == 1) t[c] = dot(f_tgp[st * 4 + c], eye);\n"
+    "        else if (g == 2) t[c] = dot(f_tgp[st * 4 + c], v0);\n"
+    "        else if (g == 3) t[c] = c == 0 ? rf.x / m + 0.5 : c == 1 ? rf.y / m + 0.5 : c == 2 ? 0.0 : 1.0;\n"
+    "        else if (g == 4) t[c] = c < 3 ? rf[c] : 1.0;\n"
+    "        else if (g == 5) t[c] = c < 3 ? n[c] : 1.0;\n"
+    "    }\n"
+    "    return vec4(dot(f_tm[st * 4], t), dot(f_tm[st * 4 + 1], t),\n"
+    "                dot(f_tm[st * 4 + 2], t), dot(f_tm[st * 4 + 3], t));\n"
+    "}\n"
+    "vec4 nv2a_light(vec3 e, vec3 n) {\n"
+    "    vec3 col = f_amb.rgb;\n"
+    "    int cm_amb = (f_on.z >> 2) & 3, cm_dif = (f_on.z >> 4) & 3;\n"
+    "    for (int i = 0; i < 8; i++) {\n"
+    "        int kind = (f_on.y >> (2 * i)) & 3;\n"
+    "        if (kind == 0) continue;\n"
+    "        vec3 l;\n"
+    "        float att = 1.0;\n"
+    "        if (kind == 1) {\n"
+    "            l = f_lv[i].xyz;\n"
+    "        } else {\n"
+    "            vec3 d3 = f_lp[i].xyz - e;\n"
+    "            float d = length(d3);\n"
+    "            if (f_lp[i].w > 0.0 && d > f_lp[i].w) continue;\n"
+    "            l = d > 1e-8 ? d3 / d : vec3(0.0, 0.0, 1.0);\n"
+    "            float a = f_lt[i].x + f_lt[i].y * d + f_lt[i].z * d * d;\n"
+    "            att = a > 1e-8 ? 1.0 / a : 1.0;\n"
+    "            if (kind == 3) {\n"
+    "                vec4 sd = f_ls[i];\n"
+    "                float inv = 1.0 / max(length(sd.xyz), 1e-8);\n"
+    "                float cphi = -inv * sd.w, ctheta = inv + cphi;\n"
+    "                float sdl = dot(sd.xyz, l), rho = inv * sdl;\n"
+    "                if (rho <= cphi) att = 0.0;\n"
+    "                else if (rho <= ctheta) att *= sdl + sd.w;\n"
+    "            }\n"
+    "        }\n"
+    "        float ndl = max(dot(n, l), 0.0);\n"
+    "        vec3 a3 = f_la[i].rgb, d3c = f_ld[i].rgb;\n"
+    "        if (cm_amb == 1) a3 *= v3.rgb; else if (cm_amb == 2) a3 *= v4.rgb;\n"
+    "        if (cm_dif == 1) d3c *= v3.rgb; else if (cm_dif == 2) d3c *= v4.rgb;\n"
+    "        col += att * (a3 + d3c * ndl);\n"
+    "    }\n"
+    "    float al = cm_dif == 1 ? v3.a : cm_dif == 2 ? v4.a : f_amb.a;\n"
+    "    return clamp(vec4(col, al), 0.0, 1.0);\n"
+    "}\n"
+    "void main() {\n"
+    "    nv2a_di = nv2a_draw_index();\n"
+    "    vec4 t0 = v9, t1 = v10, t2 = v11, t3 = v12;\n"
+    "    vD0 = clamp(v3, 0.0, 1.0); vD1 = clamp(v4, 0.0, 1.0);\n"
+    "    if (u_xform == 1) {\n"
+    "        vec4 clip = vec4(dot(u_m[nv2a_di], v0), dot(u_m[nv2a_di + 1], v0),\n"
+    "                         dot(u_m[nv2a_di + 2], v0), dot(u_m[nv2a_di + 3], v0));\n"
+    "        float w = abs(clip.w) < 1e-6 ? 1e-6 : clip.w;\n"
+    "        vec3 sw = clip.xyz + u_vpoff.xyz * w;\n"
+    "        sw.xy *= u_aa;\n"
+    "        gl_Position = nv2a_clip(sw, w);\n"
+    "        vec4 eye = vec4(dot(u_mv[nv2a_di], v0), dot(u_mv[nv2a_di + 1], v0),\n"
+    "                        dot(u_mv[nv2a_di + 2], v0), dot(u_mv[nv2a_di + 3], v0));\n"
+    "        vec3 n = vec3(dot(u_mv[nv2a_di].xyz, v2.xyz), dot(u_mv[nv2a_di + 1].xyz, v2.xyz),\n"
+    "                      dot(u_mv[nv2a_di + 2].xyz, v2.xyz));\n"
+    "        n = dot(n, n) > 1e-16 ? normalize(n) : vec3(0.0, 0.0, 1.0);\n"
+    "        if (f_on.x != 0)\n"
+    "            vD0 = nv2a_light(eye.w != 0.0 ? eye.xyz / eye.w : eye.xyz, n);\n"
+    "        t0 = nv2a_texgen(0, t0, eye, n); t1 = nv2a_texgen(1, t1, eye, n);\n"
+    "        t2 = nv2a_texgen(2, t2, eye, n); t3 = nv2a_texgen(3, t3, eye, n);\n"
+    "    } else {\n"
+    "        float w = (v0.w > 0.0) ? 1.0 / v0.w : 1.0;\n"
+    "        gl_Position = nv2a_clip(v0.xyz * w, w);\n"
+    "    }\n"
+    "    vT0 = t0; vT1 = t1; vT2 = t2; vT3 = t3;\n"
+    "    vFog = nv2a_ffp_fog();\n"
+    "}\n";
+
 const char *nv2a_gl_vsh_fixed(void)
 {
+    if (nv2a_shader_vk && nv2a_shader_ffp_ext)
+        return ffp_ext_body;
     /* Vulkan: these uniforms are members of the prelude's uniform block. */
     /* The texture matrices (GL only: nv2a_vk has no u_tm and passes the
      * coordinates through, as before): stage i's rows are u_tm[4i..4i+3],
